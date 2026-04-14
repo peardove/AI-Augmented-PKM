@@ -1,0 +1,129 @@
+import os
+
+from sqlalchemy import DateTime, ForeignKey, String, Text, func, select, text
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class User(Base):
+    __tablename__ = "users"
+
+    user_id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    username: Mapped[str] = mapped_column(String(100), unique=True)
+    password_hash: Mapped[str] = mapped_column(String(255), default="")
+    created_at: Mapped[str] = mapped_column(DateTime, server_default=func.now())
+    notes: Mapped[list["Note"]] = relationship(back_populates="user")
+
+
+class Note(Base):
+    __tablename__ = "notes"
+
+    note_id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.user_id"), index=True)
+    title: Mapped[str] = mapped_column(String(255))
+    content_md: Mapped[str] = mapped_column(Text, default="")
+    ai_chat_history: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    updated_at: Mapped[str] = mapped_column(
+        DateTime,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+    user: Mapped["User"] = relationship(back_populates="notes")
+    chat_sessions: Mapped[list["NoteChatSession"]] = relationship(
+        back_populates="note",
+        cascade="all, delete-orphan",
+    )
+
+
+class NoteChatSession(Base):
+    __tablename__ = "note_chat_sessions"
+
+    session_id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    note_id: Mapped[int] = mapped_column(ForeignKey("notes.note_id"), index=True)
+    user_id: Mapped[int] = mapped_column(index=True)
+    session_title: Mapped[str] = mapped_column(String(120), default="新会话")
+    created_at: Mapped[str] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[str] = mapped_column(
+        DateTime,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+    note: Mapped["Note"] = relationship(back_populates="chat_sessions")
+    messages: Mapped[list["NoteChatMessage"]] = relationship(
+        back_populates="session",
+        cascade="all, delete-orphan",
+    )
+
+
+class NoteChatMessage(Base):
+    __tablename__ = "note_chat_messages"
+
+    message_id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    session_id: Mapped[int] = mapped_column(ForeignKey("note_chat_sessions.session_id"), index=True)
+    role: Mapped[str] = mapped_column(String(20))
+    content: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[str] = mapped_column(DateTime, server_default=func.now())
+
+    session: Mapped["NoteChatSession"] = relationship(back_populates="messages")
+
+
+def get_database_url() -> str:
+    database_url = os.getenv("DATABASE_URL", "").strip()
+    if not database_url:
+        raise RuntimeError("DATABASE_URL 未设置，请在 backend/.env 中配置。")
+    return database_url
+
+
+def create_engine() -> AsyncEngine:
+    return create_async_engine(
+        get_database_url(),
+        pool_pre_ping=True,
+    )
+
+
+def create_session_maker(engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:
+    return async_sessionmaker(engine, expire_on_commit=False)
+
+
+async def ping_db(engine: AsyncEngine) -> bool:
+    async with engine.connect() as conn:
+        await conn.execute(text("SELECT 1"))
+    return True
+
+
+async def init_db(engine: AsyncEngine) -> None:
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    # 兼容已存在旧表：如果 notes 里还没有 ai_chat_history 字段，则自动补齐。
+    async with engine.begin() as conn:
+        result = await conn.execute(text("SHOW COLUMNS FROM notes LIKE 'ai_chat_history'"))
+        column = result.first()
+        if column is None:
+            await conn.execute(text("ALTER TABLE notes ADD COLUMN ai_chat_history LONGTEXT NULL"))
+            await conn.execute(text("UPDATE notes SET ai_chat_history='[]' WHERE ai_chat_history IS NULL"))
+            await conn.execute(text("ALTER TABLE notes MODIFY ai_chat_history LONGTEXT NOT NULL"))
+
+
+async def ensure_default_user(session: AsyncSession) -> None:
+    result = await session.execute(select(User).where(User.user_id == 1))
+    user = result.scalar_one_or_none()
+    if user is None:
+        session.add(
+            User(
+                user_id=1,
+                username="default_user",
+                password_hash="",
+            )
+        )
+        await session.commit()
