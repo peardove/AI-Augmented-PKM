@@ -1,13 +1,24 @@
 import os
 import json
+import base64
+import hashlib
+import hmac
+import re
+import secrets
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import AsyncGenerator
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+
+env_file_path = Path(__file__).resolve().parents[1] / ".env"
+load_dotenv(dotenv_path=env_file_path, override=True)
+
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from openai import AsyncOpenAI
 from pydantic import BaseModel
 from sqlalchemy import desc, func, select
@@ -16,19 +27,33 @@ from .db import (
     Note,
     NoteChatMessage,
     NoteChatSession,
+    User,
     create_engine,
     create_session_maker,
     ensure_default_user,
     init_db,
     ping_db,
 )
-
-
-env_file_path = Path(__file__).resolve().parents[1] / ".env"
-load_dotenv(dotenv_path=env_file_path, override=True)
+from .pg_db import (
+    check_pgvector_extension,
+    create_pg_engine,
+    create_pg_session_maker,
+    init_pg_db,
+    pg_enabled,
+    ping_pg,
+)
 
 engine = create_engine()
 session_maker = create_session_maker(engine)
+
+pg_engine = None
+pg_session_maker = None
+if pg_enabled():
+    try:
+        pg_engine = create_pg_engine()
+        pg_session_maker = create_pg_session_maker(pg_engine)
+    except Exception as exc:
+        print(f"[WARN] PostgreSQL not ready, fallback to MySQL: {exc}")
 
 
 @asynccontextmanager
@@ -36,6 +61,11 @@ async def lifespan(_: FastAPI):
     await init_db(engine)
     async with session_maker() as session:
         await ensure_default_user(session)
+    if pg_engine is not None:
+        try:
+            await init_pg_db(pg_engine)
+        except Exception as exc:
+            print(f"[WARN] PostgreSQL init failed, RAG disabled: {exc}")
     yield
 
 
@@ -49,12 +79,13 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-FIXED_USER_ID = 1
+bearer_scheme = HTTPBearer(auto_error=False)
+SECRET_KEY = os.getenv("SECRET_KEY", "dev-secret-key-change-me").strip()
+TOKEN_EXPIRE_SECONDS = int(os.getenv("TOKEN_EXPIRE_SECONDS", "1209600"))
 
 
 class NoteCreateRequest(BaseModel):
-    title: str = "未命名笔记"
+    title: str = "鏈懡鍚嶇瑪璁?"
     content_md: str = ""
 
 
@@ -78,7 +109,7 @@ class ChatHistoryRequest(BaseModel):
 
 
 class ChatSessionCreateRequest(BaseModel):
-    session_title: str = "新会话"
+    session_title: str = "閺傞绱扮拠?"
 
 
 class ChatSessionMessagesUpdateRequest(BaseModel):
@@ -94,6 +125,183 @@ class ChatSessionAutoTitleRequest(BaseModel):
     force: bool = False
 
 
+class AuthRegisterRequest(BaseModel):
+    username: str
+    password: str
+    nickname: str = ""
+
+
+class AuthLoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+class AuthChangePasswordRequest(BaseModel):
+    old_password: str
+    new_password: str
+
+
+def validate_username(username: str) -> None:
+    # 业界常见约束：账号名仅允许英文字母、数字和下划线。
+    if not re.fullmatch(r"[A-Za-z0-9_]{3,32}", username):
+        raise HTTPException(
+            status_code=400,
+            detail="用户名只允许 3-32 位英文/数字/下划线",
+        )
+
+
+def validate_password(password: str) -> None:
+    if len(password) < 8 or len(password) > 64:
+        raise HTTPException(status_code=400, detail="密码长度需为 8-64 位")
+    if not re.search(r"[A-Za-z]", password) or not re.search(r"\d", password):
+        raise HTTPException(status_code=400, detail="密码需同时包含字母和数字")
+
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_hex(8)
+    digest = hashlib.sha256(f"{salt}:{password}".encode("utf-8")).hexdigest()
+    return f"{salt}${digest}"
+
+
+def verify_password(password: str, stored_hash: str) -> bool:
+    try:
+        salt, digest = stored_hash.split("$", 1)
+    except ValueError:
+        return False
+    expected = hashlib.sha256(f"{salt}:{password}".encode("utf-8")).hexdigest()
+    return hmac.compare_digest(digest, expected)
+
+
+def create_access_token(user_id: int, username: str) -> str:
+    expire_at = int(time.time()) + TOKEN_EXPIRE_SECONDS
+    payload = f"{user_id}|{username}|{expire_at}"
+    signature = hmac.new(SECRET_KEY.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    raw = f"{payload}|{signature}"
+    return base64.urlsafe_b64encode(raw.encode("utf-8")).decode("utf-8")
+
+
+def decode_access_token(token: str) -> dict:
+    try:
+        raw = base64.urlsafe_b64decode(token.encode("utf-8")).decode("utf-8")
+        user_id_str, username, expire_at_str, signature = raw.split("|", 3)
+        payload = f"{user_id_str}|{username}|{expire_at_str}"
+        expected_signature = hmac.new(
+            SECRET_KEY.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256
+        ).hexdigest()
+        if not hmac.compare_digest(signature, expected_signature):
+            raise ValueError("bad signature")
+        expire_at = int(expire_at_str)
+        if expire_at < int(time.time()):
+            raise ValueError("expired")
+        return {"user_id": int(user_id_str), "username": username}
+    except Exception:
+        raise HTTPException(status_code=401, detail="登录状态无效，请重新登录")
+
+
+async def get_current_user(
+    credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
+):
+    if credentials is None or credentials.scheme.lower() != "bearer":
+        raise HTTPException(status_code=401, detail="未登录，请先登录")
+    token_data = decode_access_token(credentials.credentials)
+    async with session_maker() as session:
+        result = await session.execute(select(User).where(User.user_id == token_data["user_id"]))
+        user = result.scalar_one_or_none()
+        if user is None:
+            raise HTTPException(status_code=401, detail="用户不存在，请重新登录")
+        return user
+
+
+@app.post("/api/auth/register")
+async def register(payload: AuthRegisterRequest):
+    username = payload.username.strip()
+    password = payload.password.strip()
+    nickname = payload.nickname.strip()
+    validate_username(username)
+    validate_password(password)
+    if len(nickname) > 24:
+        raise HTTPException(status_code=400, detail="昵称最多 24 个字符")
+    async with session_maker() as session:
+        exists = await session.execute(select(User).where(User.username == username))
+        if exists.scalar_one_or_none() is not None:
+            raise HTTPException(status_code=409, detail="用户名已存在")
+        user = User(
+            username=username,
+            nickname=nickname or username,
+            password_hash=hash_password(password),
+        )
+        session.add(user)
+        await session.commit()
+        await session.refresh(user)
+        token = create_access_token(user.user_id, user.username)
+        return {
+            "token": token,
+            "user": {"user_id": user.user_id, "username": user.username, "nickname": user.nickname},
+        }
+
+
+@app.post("/api/auth/login")
+async def login(payload: AuthLoginRequest):
+    username = payload.username.strip()
+    password = payload.password.strip()
+    validate_username(username)
+    if not password:
+        raise HTTPException(status_code=400, detail="密码不能为空")
+    async with session_maker() as session:
+        result = await session.execute(select(User).where(User.username == username))
+        user = result.scalar_one_or_none()
+        if user is None:
+            raise HTTPException(status_code=401, detail="用户名或密码错误")
+        # 閸忕厧顔?MVP 闂冭埖顔岄崚婵嗩潗閸栨牜娈?default_user閿涘牆褰查懗鑺ョ梾閺堝顔曠純顔肩槕閻緤绱氶妴?
+        if not (user.password_hash or "").strip():
+            user.password_hash = hash_password(password)
+            await session.commit()
+        elif not verify_password(password, user.password_hash or ""):
+            raise HTTPException(status_code=401, detail="用户名或密码错误")
+        token = create_access_token(user.user_id, user.username)
+        if not (user.nickname or "").strip():
+            user.nickname = user.username
+            await session.commit()
+        return {
+            "token": token,
+            "user": {"user_id": user.user_id, "username": user.username, "nickname": user.nickname},
+        }
+
+
+@app.get("/api/auth/me")
+async def me(current_user: User = Depends(get_current_user)):
+    return {
+        "user_id": current_user.user_id,
+        "username": current_user.username,
+        "nickname": current_user.nickname,
+    }
+
+
+@app.post("/api/auth/change-password")
+async def change_password(
+    payload: AuthChangePasswordRequest,
+    current_user: User = Depends(get_current_user),
+):
+    old_password = payload.old_password.strip()
+    new_password = payload.new_password.strip()
+    validate_password(new_password)
+    if old_password == new_password:
+        raise HTTPException(status_code=400, detail="新密码不能与旧密码相同")
+
+    async with session_maker() as session:
+        result = await session.execute(select(User).where(User.user_id == current_user.user_id))
+        user = result.scalar_one_or_none()
+        if user is None:
+            raise HTTPException(status_code=401, detail="用户不存在，请重新登录")
+
+        if (user.password_hash or "").strip() and not verify_password(old_password, user.password_hash):
+            raise HTTPException(status_code=401, detail="旧密码错误")
+
+        user.password_hash = hash_password(new_password)
+        await session.commit()
+        return {"ok": True}
+
+
 @app.get("/api/health")
 async def health():
     return {"ok": True}
@@ -105,11 +313,25 @@ async def db_ping():
     return {"ok": True, "db": "mysql"}
 
 
+@app.get("/api/pg/ping")
+async def pg_ping():
+    if pg_engine is None:
+        return {
+            "ok": False,
+            "db": "postgresql",
+            "enabled": False,
+            "detail": "PG 閺堫亜鎯庨悽銊﹀灗鏉╃偞甯存径杈Е閿涘矁顕Λ鈧弻?backend/.env 娑?PG_ENABLE / PG_DATABASE_URL",
+        }
+    await ping_pg(pg_engine)
+    has_vector = await check_pgvector_extension(pg_engine)
+    return {"ok": True, "db": "postgresql", "enabled": True, "pgvector": has_vector}
+
+
 @app.get("/api/notes")
-async def get_notes():
+async def get_notes(current_user: User = Depends(get_current_user)):
     async with session_maker() as session:
         result = await session.execute(
-            select(Note).where(Note.user_id == FIXED_USER_ID).order_by(desc(Note.updated_at))
+            select(Note).where(Note.user_id == current_user.user_id).order_by(desc(Note.updated_at))
         )
         notes = result.scalars().all()
         return [
@@ -123,10 +345,10 @@ async def get_notes():
 
 
 @app.post("/api/notes")
-async def create_note(payload: NoteCreateRequest):
+async def create_note(payload: NoteCreateRequest, current_user: User = Depends(get_current_user)):
     async with session_maker() as session:
         note = Note(
-            user_id=FIXED_USER_ID,
+            user_id=current_user.user_id,
             title=payload.title.strip() or "未命名笔记",
             content_md=payload.content_md,
         )
@@ -142,10 +364,10 @@ async def create_note(payload: NoteCreateRequest):
 
 
 @app.get("/api/notes/{note_id}")
-async def get_note(note_id: int):
+async def get_note(note_id: int, current_user: User = Depends(get_current_user)):
     async with session_maker() as session:
         result = await session.execute(
-            select(Note).where(Note.note_id == note_id, Note.user_id == FIXED_USER_ID)
+            select(Note).where(Note.note_id == note_id, Note.user_id == current_user.user_id)
         )
         note = result.scalar_one_or_none()
         if note is None:
@@ -159,10 +381,10 @@ async def get_note(note_id: int):
 
 
 @app.put("/api/notes/{note_id}")
-async def update_note(note_id: int, payload: NoteUpdateRequest):
+async def update_note(note_id: int, payload: NoteUpdateRequest, current_user: User = Depends(get_current_user)):
     async with session_maker() as session:
         result = await session.execute(
-            select(Note).where(Note.note_id == note_id, Note.user_id == FIXED_USER_ID)
+            select(Note).where(Note.note_id == note_id, Note.user_id == current_user.user_id)
         )
         note = result.scalar_one_or_none()
         if note is None:
@@ -181,10 +403,10 @@ async def update_note(note_id: int, payload: NoteUpdateRequest):
 
 
 @app.delete("/api/notes/{note_id}")
-async def delete_note(note_id: int):
+async def delete_note(note_id: int, current_user: User = Depends(get_current_user)):
     async with session_maker() as session:
         result = await session.execute(
-            select(Note).where(Note.note_id == note_id, Note.user_id == FIXED_USER_ID)
+            select(Note).where(Note.note_id == note_id, Note.user_id == current_user.user_id)
         )
         note = result.scalar_one_or_none()
         if note is None:
@@ -196,10 +418,10 @@ async def delete_note(note_id: int):
 
 
 @app.get("/api/notes/{note_id}/chat-sessions")
-async def get_chat_sessions(note_id: int):
+async def get_chat_sessions(note_id: int, current_user: User = Depends(get_current_user)):
     async with session_maker() as session:
         note_result = await session.execute(
-            select(Note).where(Note.note_id == note_id, Note.user_id == FIXED_USER_ID)
+            select(Note).where(Note.note_id == note_id, Note.user_id == current_user.user_id)
         )
         note = note_result.scalar_one_or_none()
         if note is None:
@@ -207,7 +429,7 @@ async def get_chat_sessions(note_id: int):
 
         result = await session.execute(
             select(NoteChatSession)
-            .where(NoteChatSession.note_id == note_id, NoteChatSession.user_id == FIXED_USER_ID)
+            .where(NoteChatSession.note_id == note_id, NoteChatSession.user_id == current_user.user_id)
             .order_by(desc(NoteChatSession.updated_at))
         )
         sessions = result.scalars().all()
@@ -222,10 +444,12 @@ async def get_chat_sessions(note_id: int):
 
 
 @app.post("/api/notes/{note_id}/chat-sessions")
-async def create_chat_session(note_id: int, payload: ChatSessionCreateRequest):
+async def create_chat_session(
+    note_id: int, payload: ChatSessionCreateRequest, current_user: User = Depends(get_current_user)
+):
     async with session_maker() as session:
         note_result = await session.execute(
-            select(Note).where(Note.note_id == note_id, Note.user_id == FIXED_USER_ID)
+            select(Note).where(Note.note_id == note_id, Note.user_id == current_user.user_id)
         )
         note = note_result.scalar_one_or_none()
         if note is None:
@@ -233,7 +457,7 @@ async def create_chat_session(note_id: int, payload: ChatSessionCreateRequest):
 
         chat_session = NoteChatSession(
             note_id=note_id,
-            user_id=FIXED_USER_ID,
+            user_id=current_user.user_id,
             session_title=payload.session_title.strip() or "新会话",
         )
         session.add(chat_session)
@@ -247,12 +471,14 @@ async def create_chat_session(note_id: int, payload: ChatSessionCreateRequest):
 
 
 @app.put("/api/chat-sessions/{session_id}")
-async def rename_chat_session(session_id: int, payload: ChatSessionRenameRequest):
+async def rename_chat_session(
+    session_id: int, payload: ChatSessionRenameRequest, current_user: User = Depends(get_current_user)
+):
     async with session_maker() as session:
         result = await session.execute(
             select(NoteChatSession).where(
                 NoteChatSession.session_id == session_id,
-                NoteChatSession.user_id == FIXED_USER_ID,
+                NoteChatSession.user_id == current_user.user_id,
             )
         )
         chat_session = result.scalar_one_or_none()
@@ -271,12 +497,12 @@ async def rename_chat_session(session_id: int, payload: ChatSessionRenameRequest
 
 
 @app.delete("/api/chat-sessions/{session_id}")
-async def delete_chat_session(session_id: int):
+async def delete_chat_session(session_id: int, current_user: User = Depends(get_current_user)):
     async with session_maker() as session:
         result = await session.execute(
             select(NoteChatSession).where(
                 NoteChatSession.session_id == session_id,
-                NoteChatSession.user_id == FIXED_USER_ID,
+                NoteChatSession.user_id == current_user.user_id,
             )
         )
         chat_session = result.scalar_one_or_none()
@@ -289,12 +515,14 @@ async def delete_chat_session(session_id: int):
 
 
 @app.post("/api/chat-sessions/{session_id}/auto-title")
-async def auto_title_chat_session(session_id: int, payload: ChatSessionAutoTitleRequest):
+async def auto_title_chat_session(
+    session_id: int, payload: ChatSessionAutoTitleRequest, current_user: User = Depends(get_current_user)
+):
     async with session_maker() as session:
         result = await session.execute(
             select(NoteChatSession).where(
                 NoteChatSession.session_id == session_id,
-                NoteChatSession.user_id == FIXED_USER_ID,
+                NoteChatSession.user_id == current_user.user_id,
             )
         )
         chat_session = result.scalar_one_or_none()
@@ -351,12 +579,12 @@ async def auto_title_chat_session(session_id: int, payload: ChatSessionAutoTitle
 
 
 @app.get("/api/chat-sessions/{session_id}/messages")
-async def get_chat_session_messages(session_id: int):
+async def get_chat_session_messages(session_id: int, current_user: User = Depends(get_current_user)):
     async with session_maker() as session:
         session_result = await session.execute(
             select(NoteChatSession).where(
                 NoteChatSession.session_id == session_id,
-                NoteChatSession.user_id == FIXED_USER_ID,
+                NoteChatSession.user_id == current_user.user_id,
             )
         )
         chat_session = session_result.scalar_one_or_none()
@@ -380,12 +608,14 @@ async def get_chat_session_messages(session_id: int):
 
 
 @app.put("/api/chat-sessions/{session_id}/messages")
-async def update_chat_session_messages(session_id: int, payload: ChatSessionMessagesUpdateRequest):
+async def update_chat_session_messages(
+    session_id: int, payload: ChatSessionMessagesUpdateRequest, current_user: User = Depends(get_current_user)
+):
     async with session_maker() as session:
         session_result = await session.execute(
             select(NoteChatSession).where(
                 NoteChatSession.session_id == session_id,
-                NoteChatSession.user_id == FIXED_USER_ID,
+                NoteChatSession.user_id == current_user.user_id,
             )
         )
         chat_session = session_result.scalar_one_or_none()
@@ -410,10 +640,10 @@ async def update_chat_session_messages(session_id: int, payload: ChatSessionMess
 
 
 @app.get("/api/notes/{note_id}/chat-history")
-async def get_note_chat_history(note_id: int):
+async def get_note_chat_history(note_id: int, current_user: User = Depends(get_current_user)):
     async with session_maker() as session:
         result = await session.execute(
-            select(Note).where(Note.note_id == note_id, Note.user_id == FIXED_USER_ID)
+            select(Note).where(Note.note_id == note_id, Note.user_id == current_user.user_id)
         )
         note = result.scalar_one_or_none()
         if note is None:
@@ -429,10 +659,12 @@ async def get_note_chat_history(note_id: int):
 
 
 @app.put("/api/notes/{note_id}/chat-history")
-async def update_note_chat_history(note_id: int, payload: ChatHistoryRequest):
+async def update_note_chat_history(
+    note_id: int, payload: ChatHistoryRequest, current_user: User = Depends(get_current_user)
+):
     async with session_maker() as session:
         result = await session.execute(
-            select(Note).where(Note.note_id == note_id, Note.user_id == FIXED_USER_ID)
+            select(Note).where(Note.note_id == note_id, Note.user_id == current_user.user_id)
         )
         note = result.scalar_one_or_none()
         if note is None:
@@ -462,15 +694,13 @@ def sse_event(payload: dict) -> str:
 
 
 @app.post("/api/agent/chat")
-async def agent_chat(payload: AgentChatRequest):
+async def agent_chat(payload: AgentChatRequest, _: User = Depends(get_current_user)):
     client = build_openai_client()
     model_name = os.getenv("LLM_MODEL", "deepseek-chat").strip()
     system_prompt = (
         "你是一个智能伴写助手。请优先依据用户提供的笔记内容回答问题或进行润色、总结。"
         "如果用户问题与笔记有关，先基于笔记作答，不要忽略笔记上下文。"
     )
-
-    # 核心提示词拼装：把“当前笔记全文”强制注入上下文，确保模型回答紧扣正文内容。
     composed_messages = [
         {"role": "system", "content": system_prompt},
         {
@@ -494,7 +724,7 @@ async def agent_chat(payload: AgentChatRequest):
                 stream=True,
                 temperature=0.7,
             )
-            # 核心流式逻辑：每拿到一个 token 就立刻推送给前端，实现“打字机”效果。
+            # 閺嶇绺惧ù浣哥础闁槒绶敍姘槨閹峰灝鍩屾稉鈧稉?token 鐏忚京鐝涢崚缁樺腹闁胶绮伴崜宥囶伂閿涘苯鐤勯悳鎵斥偓婊勫ⅵ鐎涙婧€閳ユ繃鏅ラ弸婧库偓?
             async for chunk in stream:
                 delta = chunk.choices[0].delta.content if chunk.choices else None
                 if delta:
@@ -511,3 +741,4 @@ async def agent_chat(payload: AgentChatRequest):
             "Connection": "keep-alive",
         },
     )
+

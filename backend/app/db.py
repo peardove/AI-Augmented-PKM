@@ -19,6 +19,7 @@ class User(Base):
 
     user_id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     username: Mapped[str] = mapped_column(String(100), unique=True)
+    nickname: Mapped[str] = mapped_column(String(100), default="")
     password_hash: Mapped[str] = mapped_column(String(255), default="")
     created_at: Mapped[str] = mapped_column(DateTime, server_default=func.now())
     notes: Mapped[list["Note"]] = relationship(back_populates="user")
@@ -114,6 +115,15 @@ async def init_db(engine: AsyncEngine) -> None:
             await conn.execute(text("UPDATE notes SET ai_chat_history='[]' WHERE ai_chat_history IS NULL"))
             await conn.execute(text("ALTER TABLE notes MODIFY ai_chat_history LONGTEXT NOT NULL"))
 
+    # 兼容已存在旧表：如果 users 里还没有 nickname 字段，则自动补齐。
+    async with engine.begin() as conn:
+        result = await conn.execute(text("SHOW COLUMNS FROM users LIKE 'nickname'"))
+        column = result.first()
+        if column is None:
+            await conn.execute(text("ALTER TABLE users ADD COLUMN nickname VARCHAR(100) NULL"))
+            await conn.execute(text("UPDATE users SET nickname='' WHERE nickname IS NULL"))
+            await conn.execute(text("ALTER TABLE users MODIFY nickname VARCHAR(100) NOT NULL"))
+
 
 async def ensure_default_user(session: AsyncSession) -> None:
     result = await session.execute(select(User).where(User.user_id == 1))
@@ -123,6 +133,7 @@ async def ensure_default_user(session: AsyncSession) -> None:
             User(
                 user_id=1,
                 username="default_user",
+                nickname="默认用户",
                 password_hash="",
             )
         )

@@ -4,6 +4,14 @@ import { marked } from 'marked'
 import DOMPurify from 'dompurify'
 
 const apiBase = 'http://127.0.0.1:8001'
+const authToken = ref(localStorage.getItem('pkm_token') || '')
+const authUser = ref(null)
+const authMode = ref('login')
+const authUsername = ref('')
+const authNickname = ref('')
+const authPassword = ref('')
+const authStatus = ref('')
+const authError = ref('')
 const healthText = ref('检测中...')
 const dbText = ref('未检测')
 const notes = ref([])
@@ -51,9 +59,30 @@ function defaultChatMessages() {
   ]
 }
 
+function authHeaders(extraHeaders = {}) {
+  const headers = { ...extraHeaders }
+  if (authToken.value) {
+    headers.Authorization = `Bearer ${authToken.value}`
+  }
+  return headers
+}
+
+async function apiFetch(path, options = {}) {
+  const nextOptions = { ...options }
+  nextOptions.headers = authHeaders(options.headers || {})
+  const response = await fetch(`${apiBase}${path}`, nextOptions)
+  if (response.status === 401) {
+    authToken.value = ''
+    authUser.value = null
+    localStorage.removeItem('pkm_token')
+    authStatus.value = '登录已失效，请重新登录'
+  }
+  return response
+}
+
 async function checkHealth() {
   try {
-    const res = await fetch(`${apiBase}/api/health`)
+    const res = await apiFetch('/api/health')
     if (!res.ok) {
       throw new Error(`HTTP ${res.status}`)
     }
@@ -64,10 +93,123 @@ async function checkHealth() {
   }
 }
 
+async function loadCurrentUser() {
+  if (!authToken.value) {
+    return
+  }
+  try {
+    const res = await apiFetch('/api/auth/me')
+    if (!res.ok) {
+      return
+    }
+    authUser.value = await res.json()
+    const displayName = authUser.value.nickname || authUser.value.username
+    authStatus.value = `已登录：${displayName}`
+  } catch (error) {
+    authStatus.value = `读取登录态失败：${error.message}`
+  }
+}
+
+async function submitAuth() {
+  const username = authUsername.value.trim()
+  const nickname = authNickname.value.trim()
+  const password = authPassword.value.trim()
+  authError.value = ''
+  if (!username || !password) {
+    authError.value = '请输入用户名和密码'
+    return
+  }
+  const endpoint = authMode.value === 'register' ? '/api/auth/register' : '/api/auth/login'
+  try {
+    const res = await fetch(`${apiBase}${endpoint}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        username,
+        password,
+        nickname: authMode.value === 'register' ? nickname : '',
+      }),
+    })
+    let data = {}
+    try {
+      data = await res.json()
+    } catch {
+      data = {}
+    }
+    if (!res.ok) {
+      throw new Error(data.detail || `HTTP ${res.status}`)
+    }
+    authToken.value = data.token
+    authUser.value = data.user
+    localStorage.setItem('pkm_token', data.token)
+    authPassword.value = ''
+    authNickname.value = ''
+    authStatus.value = authMode.value === 'register' ? '注册并登录成功' : '登录成功'
+    await loadNotes()
+  } catch (error) {
+    authError.value = `认证失败：${error.message}`
+  }
+}
+
+function logout() {
+  authToken.value = ''
+  authUser.value = null
+  notes.value = []
+  activeNoteId.value = null
+  titleInput.value = ''
+  contentInput.value = ''
+  chatSessions.value = []
+  activeSessionId.value = null
+  chatMessages.value = defaultChatMessages()
+  localStorage.removeItem('pkm_token')
+  authStatus.value = '已退出登录'
+  authError.value = ''
+}
+
+async function changePassword() {
+  if (!authUser.value) {
+    return
+  }
+  const oldPassword = window.prompt('请输入旧密码')
+  if (oldPassword === null) {
+    return
+  }
+  const newPassword = window.prompt('请输入新密码（8-64位，需含字母和数字）')
+  if (newPassword === null) {
+    return
+  }
+  try {
+    const res = await apiFetch('/api/auth/change-password', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        old_password: oldPassword,
+        new_password: newPassword,
+      }),
+    })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) {
+      throw new Error(data.detail || `HTTP ${res.status}`)
+    }
+    authStatus.value = '密码修改成功'
+  } catch (error) {
+    authError.value = `改密失败：${error.message}`
+  }
+}
+
+function toggleAuthMode() {
+  authMode.value = authMode.value === 'login' ? 'register' : 'login'
+  authError.value = ''
+}
+
 async function checkDb() {
   dbText.value = '检测中...'
   try {
-    const res = await fetch(`${apiBase}/api/db/ping`)
+    const res = await apiFetch('/api/db/ping')
     if (!res.ok) {
       throw new Error(`HTTP ${res.status}`)
     }
@@ -81,7 +223,7 @@ async function checkDb() {
 async function loadNotes() {
   loadingNotes.value = true
   try {
-    const res = await fetch(`${apiBase}/api/notes`)
+    const res = await apiFetch('/api/notes')
     if (!res.ok) {
       throw new Error(`HTTP ${res.status}`)
     }
@@ -98,7 +240,7 @@ async function loadNotes() {
 
 async function openNote(noteId) {
   try {
-    const res = await fetch(`${apiBase}/api/notes/${noteId}`)
+    const res = await apiFetch(`/api/notes/${noteId}`)
     if (!res.ok) {
       throw new Error(`HTTP ${res.status}`)
     }
@@ -115,7 +257,7 @@ async function openNote(noteId) {
 
 async function createNote() {
   try {
-    const res = await fetch(`${apiBase}/api/notes`, {
+    const res = await apiFetch('/api/notes', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -144,7 +286,7 @@ async function saveCurrentNote() {
 
   saveText.value = '保存中...'
   try {
-    const res = await fetch(`${apiBase}/api/notes/${activeNoteId.value}`, {
+    const res = await apiFetch(`/api/notes/${activeNoteId.value}`, {
       method: 'PUT',
       headers: {
         'Content-Type': 'application/json',
@@ -171,7 +313,7 @@ async function deleteCurrentNote() {
   }
 
   try {
-    const res = await fetch(`${apiBase}/api/notes/${activeNoteId.value}`, {
+    const res = await apiFetch(`/api/notes/${activeNoteId.value}`, {
       method: 'DELETE',
     })
     if (!res.ok) {
@@ -193,7 +335,7 @@ async function deleteCurrentNote() {
 async function loadChatSessions(noteId, preferredSessionId = null) {
   loadingSessions.value = true
   try {
-    const res = await fetch(`${apiBase}/api/notes/${noteId}/chat-sessions`)
+    const res = await apiFetch(`/api/notes/${noteId}/chat-sessions`)
     if (!res.ok) {
       throw new Error(`HTTP ${res.status}`)
     }
@@ -225,7 +367,7 @@ async function createChatSession(noteId = activeNoteId.value) {
     return
   }
   try {
-    const res = await fetch(`${apiBase}/api/notes/${noteId}/chat-sessions`, {
+    const res = await apiFetch(`/api/notes/${noteId}/chat-sessions`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -255,7 +397,7 @@ async function renameActiveChatSession() {
   }
 
   try {
-    const res = await fetch(`${apiBase}/api/chat-sessions/${activeSessionId.value}`, {
+    const res = await apiFetch(`/api/chat-sessions/${activeSessionId.value}`, {
       method: 'PUT',
       headers: {
         'Content-Type': 'application/json',
@@ -284,7 +426,7 @@ async function deleteActiveChatSession() {
   }
 
   try {
-    const res = await fetch(`${apiBase}/api/chat-sessions/${activeSessionId.value}`, {
+    const res = await apiFetch(`/api/chat-sessions/${activeSessionId.value}`, {
       method: 'DELETE',
     })
     if (!res.ok) {
@@ -299,7 +441,7 @@ async function deleteActiveChatSession() {
 
 async function openChatSession(sessionId) {
   try {
-    const res = await fetch(`${apiBase}/api/chat-sessions/${sessionId}/messages`)
+    const res = await apiFetch(`/api/chat-sessions/${sessionId}/messages`)
     if (!res.ok) {
       throw new Error(`HTTP ${res.status}`)
     }
@@ -324,7 +466,7 @@ async function persistSessionMessages() {
     return
   }
   try {
-    await fetch(`${apiBase}/api/chat-sessions/${activeSessionId.value}/messages`, {
+    await apiFetch(`/api/chat-sessions/${activeSessionId.value}/messages`, {
       method: 'PUT',
       headers: {
         'Content-Type': 'application/json',
@@ -363,7 +505,7 @@ async function maybeAutoTitleSession() {
   }
 
   try {
-    const res = await fetch(`${apiBase}/api/chat-sessions/${activeSessionId.value}/auto-title`, {
+    const res = await apiFetch(`/api/chat-sessions/${activeSessionId.value}/auto-title`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -416,7 +558,7 @@ async function sendMessage() {
   }
 
   try {
-    const response = await fetch(`${apiBase}/api/agent/chat`, {
+    const response = await apiFetch('/api/agent/chat', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -580,7 +722,12 @@ function resetPaneWidth(side) {
 onMounted(() => {
   checkHealth()
   checkDb()
-  loadNotes()
+  if (authToken.value) {
+    loadCurrentUser()
+    loadNotes()
+  } else {
+    authStatus.value = '请先登录'
+  }
 })
 
 onBeforeUnmount(() => {
@@ -589,7 +736,28 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="h-full w-full bg-zinc-950 text-zinc-100">
+  <div class="relative h-full w-full bg-zinc-950 text-zinc-100">
+    <div class="flex items-center justify-between border-b border-zinc-800 px-4 py-2 text-xs">
+      <div class="text-zinc-400">{{ authStatus || '未登录' }}</div>
+      <div class="flex items-center gap-2">
+        <span v-if="authUser" class="rounded bg-zinc-800 px-2 py-1">用户：{{ authUser.username }}</span>
+        <span v-if="authUser?.nickname" class="rounded bg-zinc-800 px-2 py-1">昵称：{{ authUser.nickname }}</span>
+        <button
+          v-if="authUser"
+          class="rounded bg-indigo-700 px-2 py-1 text-white"
+          @click="changePassword"
+        >
+          修改密码
+        </button>
+        <button
+          v-if="authUser"
+          class="rounded bg-rose-700 px-2 py-1 text-white"
+          @click="logout"
+        >
+          退出登录
+        </button>
+      </div>
+    </div>
     <div class="flex h-full min-w-0">
       <aside class="shrink-0 overflow-hidden border-r border-zinc-800 p-4" :style="{ width: `${leftPaneWidth}px` }">
         <div class="mb-4 flex items-center justify-between">
@@ -788,6 +956,48 @@ onBeforeUnmount(() => {
           </button>
         </div>
       </section>
+    </div>
+    <div
+      v-if="!authToken"
+      class="absolute inset-0 z-20 flex items-center justify-center bg-black/70"
+    >
+      <div class="w-[360px] rounded border border-zinc-700 bg-zinc-900 p-4 shadow-xl">
+        <h3 class="mb-3 text-base font-semibold">
+          {{ authMode === 'login' ? '登录' : '注册并登录' }}
+        </h3>
+        <input
+          v-model="authUsername"
+          class="mb-2 w-full rounded border border-zinc-700 bg-zinc-950 p-2 text-sm outline-none"
+          placeholder="用户名（3-32位，英文/数字/下划线）"
+        />
+        <input
+          v-if="authMode === 'register'"
+          v-model="authNickname"
+          class="mb-2 w-full rounded border border-zinc-700 bg-zinc-950 p-2 text-sm outline-none"
+          placeholder="昵称（可中文，最多24字，不填默认同用户名）"
+        />
+        <input
+          v-model="authPassword"
+          type="password"
+          class="mb-3 w-full rounded border border-zinc-700 bg-zinc-950 p-2 text-sm outline-none"
+          placeholder="密码（8-64位，需含字母和数字）"
+        />
+        <div class="mb-2 flex gap-2">
+          <button
+            class="flex-1 rounded bg-indigo-600 px-3 py-2 text-sm text-white"
+            @click="submitAuth"
+          >
+            {{ authMode === 'login' ? '登录' : '注册并登录' }}
+          </button>
+          <button
+            class="rounded bg-zinc-700 px-3 py-2 text-sm text-white"
+            @click="toggleAuthMode"
+          >
+            切换{{ authMode === 'login' ? '注册' : '登录' }}
+          </button>
+        </div>
+        <p v-if="authError" class="text-xs text-rose-400">{{ authError }}</p>
+      </div>
     </div>
   </div>
 </template>
