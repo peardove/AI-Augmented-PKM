@@ -1,0 +1,1392 @@
+import os
+import json
+import base64
+import hashlib
+import hmac
+import re
+import secrets
+import time
+import asyncio
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import AsyncGenerator
+
+from dotenv import load_dotenv
+
+env_file_path = Path(__file__).resolve().parents[1] / ".env"
+load_dotenv(dotenv_path=env_file_path, override=True)
+
+from fastapi import Depends, FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from openai import AsyncOpenAI
+from pydantic import BaseModel
+from sentence_transformers import SentenceTransformer
+from sqlalchemy import delete, desc, func, select, text
+
+from .db import (
+    Note,
+    NoteLink,
+    NoteChatMessage,
+    NoteChatSession,
+    User,
+    create_engine,
+    create_session_maker,
+    ensure_default_user,
+    init_db,
+    ping_db,
+)
+from .pg_db import (
+    NoteEmbeddingChunk,
+    check_pgvector_extension,
+    create_pg_engine,
+    create_pg_session_maker,
+    init_pg_db,
+    pg_enabled,
+    ping_pg,
+)
+
+engine = create_engine()
+session_maker = create_session_maker(engine)
+
+pg_engine = None
+pg_session_maker = None
+if pg_enabled():
+    try:
+        pg_engine = create_pg_engine()
+        pg_session_maker = create_pg_session_maker(pg_engine)
+    except Exception as exc:
+        print(f"[WARN] PostgreSQL not ready, fallback to MySQL: {exc}")
+
+local_embedding_model = None
+local_embedding_model_error = ""
+LOCAL_EMBEDDING_MODEL_NAME = os.getenv("LOCAL_EMBEDDING_MODEL", "BAAI/bge-small-zh-v1.5").strip()
+LOCAL_EMBEDDING_MODEL_PATH = os.getenv("LOCAL_EMBEDDING_MODEL_PATH", "").strip()
+
+
+def resolve_local_embedding_source() -> str:
+    """
+    优先使用 .env 中配置的本地绝对路径；
+    未配置路径时，回退到 LOCAL_EMBEDDING_MODEL（通常是已缓存模型名）。
+    """
+    if LOCAL_EMBEDDING_MODEL_PATH:
+        configured = Path(LOCAL_EMBEDDING_MODEL_PATH).expanduser()
+        if not configured.is_absolute():
+            raise RuntimeError(
+                "LOCAL_EMBEDDING_MODEL_PATH 必须是本地绝对路径，例如 D:/AI_Models_Cache/models--BAAI--bge-small-zh-v1.5"
+            )
+        if not configured.exists():
+            raise RuntimeError(
+                f"LOCAL_EMBEDDING_MODEL_PATH 不存在：{configured}"
+            )
+        return str(configured)
+    return LOCAL_EMBEDDING_MODEL_NAME
+
+
+def get_local_embedding_model() -> SentenceTransformer:
+    global local_embedding_model
+    global local_embedding_model_error
+    if local_embedding_model is None:
+        try:
+            model_source = resolve_local_embedding_source()
+            # 强制只读取本地文件，避免启动时访问 HuggingFace 网络。
+            local_embedding_model = SentenceTransformer(
+                model_source,
+                local_files_only=True,
+            )
+            local_embedding_model_error = ""
+        except Exception as error:
+            local_embedding_model_error = str(error)
+            raise RuntimeError(local_embedding_model_error)
+    return local_embedding_model
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    await init_db(engine)
+    async with session_maker() as session:
+        await ensure_default_user(session)
+    if pg_engine is not None:
+        try:
+            await init_pg_db(pg_engine)
+        except Exception as exc:
+            print(f"[WARN] PostgreSQL init failed, RAG disabled: {exc}")
+        try:
+            # 启动阶段预加载本地 embedding 模型，避免首次检索长时间等待。
+            await asyncio.to_thread(get_local_embedding_model)
+        except Exception as exc:
+            print(f"[WARN] Local embedding model preload failed: {exc}")
+    yield
+
+
+app = FastAPI(title="AI-Augmented PKM API (MVP)", lifespan=lifespan)
+
+frontend_origin = os.getenv("FRONTEND_ORIGIN", "http://localhost:5173").strip()
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[frontend_origin],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+bearer_scheme = HTTPBearer(auto_error=False)
+SECRET_KEY = os.getenv("SECRET_KEY", "dev-secret-key-change-me").strip()
+TOKEN_EXPIRE_SECONDS = int(os.getenv("TOKEN_EXPIRE_SECONDS", "1209600"))
+
+
+class NoteCreateRequest(BaseModel):
+    title: str = "鏈懡鍚嶇瑪璁?"
+    content_md: str = ""
+
+
+class NoteUpdateRequest(BaseModel):
+    title: str
+    content_md: str
+
+
+class ChatMessage(BaseModel):
+    role: str
+    content: str
+
+
+class AgentChatRequest(BaseModel):
+    messages: list[ChatMessage]
+    current_note_content: str
+    assistant_mode: str = "dialogue"
+    scene_mode: str = "study"
+
+
+class TypoProofreadRequest(BaseModel):
+    note_title: str = ""
+    note_content: str
+
+
+class GrammarProofreadRequest(BaseModel):
+    note_title: str = ""
+    note_content: str
+
+
+class NoteAugmentRequest(BaseModel):
+    note_title: str = ""
+    note_content: str
+    user_prompt: str = ""
+    assistant_mode: str = "assist"
+    scene_mode: str = "study"
+
+
+class RagRecommendRequest(BaseModel):
+    note_id: int
+    note_title: str = ""
+    note_content: str
+    similarity_threshold: float = 0.75
+    max_results: int = 3
+
+
+class ChatHistoryRequest(BaseModel):
+    messages: list[ChatMessage]
+
+
+class ChatSessionCreateRequest(BaseModel):
+    session_title: str = "閺傞绱扮拠?"
+
+
+class ChatSessionMessagesUpdateRequest(BaseModel):
+    messages: list[ChatMessage]
+
+
+class ChatSessionRenameRequest(BaseModel):
+    session_title: str
+
+
+class ChatSessionAutoTitleRequest(BaseModel):
+    messages: list[ChatMessage]
+    force: bool = False
+
+
+class AuthRegisterRequest(BaseModel):
+    username: str
+    password: str
+    nickname: str = ""
+
+
+class AuthLoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+class AuthChangePasswordRequest(BaseModel):
+    old_password: str
+    new_password: str
+
+
+class AuthChangeNicknameRequest(BaseModel):
+    nickname: str
+
+
+WIKILINK_PATTERN = re.compile(r"\[\[([^\[\]\n]+?)\]\]")
+
+
+def extract_wikilink_titles(content_md: str) -> list[str]:
+    titles: list[str] = []
+    seen: set[str] = set()
+    for match in WIKILINK_PATTERN.finditer(content_md or ""):
+        title = match.group(1).strip()
+        if not title:
+            continue
+        norm = title.casefold()
+        if norm in seen:
+            continue
+        seen.add(norm)
+        titles.append(title)
+    return titles
+
+
+async def sync_note_links(session, note_id: int, user_id: int, content_md: str) -> None:
+    await session.execute(
+        delete(NoteLink).where(
+            NoteLink.user_id == user_id,
+            NoteLink.source_note_id == note_id,
+        )
+    )
+    titles = extract_wikilink_titles(content_md)
+    if not titles:
+        return
+
+    result = await session.execute(
+        select(Note.note_id, Note.title).where(
+            Note.user_id == user_id,
+            Note.title.in_(titles),
+        )
+    )
+    matched = result.all()
+    title_to_note_id = {str(row.title).casefold(): int(row.note_id) for row in matched}
+
+    for title in titles:
+        target_id = title_to_note_id.get(title.casefold())
+        if not target_id or target_id == note_id:
+            continue
+        session.add(
+            NoteLink(
+                user_id=user_id,
+                source_note_id=note_id,
+                target_note_id=target_id,
+            )
+        )
+
+
+def validate_username(username: str) -> None:
+    # 业界常见约束：账号名仅允许英文字母、数字和下划线。
+    if not re.fullmatch(r"[A-Za-z0-9_]{3,32}", username):
+        raise HTTPException(
+            status_code=400,
+            detail="用户名只允许 3-32 位英文/数字/下划线",
+        )
+
+
+def validate_password(password: str) -> None:
+    if len(password) < 8 or len(password) > 64:
+        raise HTTPException(status_code=400, detail="密码长度需为 8-64 位")
+    if not re.search(r"[A-Za-z]", password) or not re.search(r"\d", password):
+        raise HTTPException(status_code=400, detail="密码需同时包含字母和数字")
+
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_hex(8)
+    digest = hashlib.sha256(f"{salt}:{password}".encode("utf-8")).hexdigest()
+    return f"{salt}${digest}"
+
+
+def verify_password(password: str, stored_hash: str) -> bool:
+    try:
+        salt, digest = stored_hash.split("$", 1)
+    except ValueError:
+        return False
+    expected = hashlib.sha256(f"{salt}:{password}".encode("utf-8")).hexdigest()
+    return hmac.compare_digest(digest, expected)
+
+
+def create_access_token(user_id: int, username: str) -> str:
+    expire_at = int(time.time()) + TOKEN_EXPIRE_SECONDS
+    payload = f"{user_id}|{username}|{expire_at}"
+    signature = hmac.new(SECRET_KEY.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    raw = f"{payload}|{signature}"
+    return base64.urlsafe_b64encode(raw.encode("utf-8")).decode("utf-8")
+
+
+def decode_access_token(token: str) -> dict:
+    try:
+        raw = base64.urlsafe_b64decode(token.encode("utf-8")).decode("utf-8")
+        user_id_str, username, expire_at_str, signature = raw.split("|", 3)
+        payload = f"{user_id_str}|{username}|{expire_at_str}"
+        expected_signature = hmac.new(
+            SECRET_KEY.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256
+        ).hexdigest()
+        if not hmac.compare_digest(signature, expected_signature):
+            raise ValueError("bad signature")
+        expire_at = int(expire_at_str)
+        if expire_at < int(time.time()):
+            raise ValueError("expired")
+        return {"user_id": int(user_id_str), "username": username}
+    except Exception:
+        raise HTTPException(status_code=401, detail="登录状态无效，请重新登录")
+
+
+async def get_current_user(
+    credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
+):
+    if credentials is None or credentials.scheme.lower() != "bearer":
+        raise HTTPException(status_code=401, detail="未登录，请先登录")
+    token_data = decode_access_token(credentials.credentials)
+    async with session_maker() as session:
+        result = await session.execute(select(User).where(User.user_id == token_data["user_id"]))
+        user = result.scalar_one_or_none()
+        if user is None:
+            raise HTTPException(status_code=401, detail="用户不存在，请重新登录")
+        return user
+
+
+@app.post("/api/auth/register")
+async def register(payload: AuthRegisterRequest):
+    username = payload.username.strip()
+    password = payload.password.strip()
+    nickname = payload.nickname.strip()
+    validate_username(username)
+    validate_password(password)
+    if len(nickname) > 24:
+        raise HTTPException(status_code=400, detail="昵称最多 24 个字符")
+    async with session_maker() as session:
+        exists = await session.execute(select(User).where(User.username == username))
+        if exists.scalar_one_or_none() is not None:
+            raise HTTPException(status_code=409, detail="用户名已存在")
+        user = User(
+            username=username,
+            nickname=nickname or username,
+            password_hash=hash_password(password),
+        )
+        session.add(user)
+        await session.commit()
+        await session.refresh(user)
+        token = create_access_token(user.user_id, user.username)
+        return {
+            "token": token,
+            "user": {"user_id": user.user_id, "username": user.username, "nickname": user.nickname},
+        }
+
+
+@app.post("/api/auth/login")
+async def login(payload: AuthLoginRequest):
+    username = payload.username.strip()
+    password = payload.password.strip()
+    validate_username(username)
+    if not password:
+        raise HTTPException(status_code=400, detail="密码不能为空")
+    async with session_maker() as session:
+        result = await session.execute(select(User).where(User.username == username))
+        user = result.scalar_one_or_none()
+        if user is None:
+            raise HTTPException(status_code=401, detail="用户名或密码错误")
+        # 閸忕厧顔?MVP 闂冭埖顔岄崚婵嗩潗閸栨牜娈?default_user閿涘牆褰查懗鑺ョ梾閺堝顔曠純顔肩槕閻緤绱氶妴?
+        if not (user.password_hash or "").strip():
+            user.password_hash = hash_password(password)
+            await session.commit()
+        elif not verify_password(password, user.password_hash or ""):
+            raise HTTPException(status_code=401, detail="用户名或密码错误")
+        token = create_access_token(user.user_id, user.username)
+        if not (user.nickname or "").strip():
+            user.nickname = user.username
+            await session.commit()
+        return {
+            "token": token,
+            "user": {"user_id": user.user_id, "username": user.username, "nickname": user.nickname},
+        }
+
+
+@app.get("/api/auth/me")
+async def me(current_user: User = Depends(get_current_user)):
+    return {
+        "user_id": current_user.user_id,
+        "username": current_user.username,
+        "nickname": current_user.nickname,
+    }
+
+
+@app.post("/api/auth/change-password")
+async def change_password(
+    payload: AuthChangePasswordRequest,
+    current_user: User = Depends(get_current_user),
+):
+    old_password = payload.old_password.strip()
+    new_password = payload.new_password.strip()
+    validate_password(new_password)
+    if old_password == new_password:
+        raise HTTPException(status_code=400, detail="新密码不能与旧密码相同")
+
+    async with session_maker() as session:
+        result = await session.execute(select(User).where(User.user_id == current_user.user_id))
+        user = result.scalar_one_or_none()
+        if user is None:
+            raise HTTPException(status_code=401, detail="用户不存在，请重新登录")
+
+        if (user.password_hash or "").strip() and not verify_password(old_password, user.password_hash):
+            raise HTTPException(status_code=401, detail="旧密码错误")
+
+        user.password_hash = hash_password(new_password)
+        await session.commit()
+        return {"ok": True}
+
+
+@app.post("/api/auth/change-nickname")
+async def change_nickname(
+    payload: AuthChangeNicknameRequest,
+    current_user: User = Depends(get_current_user),
+):
+    nickname = payload.nickname.strip()
+    if not nickname:
+        raise HTTPException(status_code=400, detail="昵称不能为空")
+    if len(nickname) > 24:
+        raise HTTPException(status_code=400, detail="昵称最多 24 个字符")
+
+    async with session_maker() as session:
+        result = await session.execute(select(User).where(User.user_id == current_user.user_id))
+        user = result.scalar_one_or_none()
+        if user is None:
+            raise HTTPException(status_code=401, detail="用户不存在，请重新登录")
+        user.nickname = nickname
+        await session.commit()
+        await session.refresh(user)
+        return {
+            "ok": True,
+            "user": {
+                "user_id": user.user_id,
+                "username": user.username,
+                "nickname": user.nickname,
+            },
+        }
+
+
+@app.get("/api/health")
+async def health():
+    return {"ok": True}
+
+
+@app.get("/api/db/ping")
+async def db_ping():
+    await ping_db(engine)
+    return {"ok": True, "db": "mysql"}
+
+
+@app.get("/api/pg/ping")
+async def pg_ping():
+    if pg_engine is None:
+        return {
+            "ok": False,
+            "db": "postgresql",
+            "enabled": False,
+            "detail": "PG 閺堫亜鎯庨悽銊﹀灗鏉╃偞甯存径杈Е閿涘矁顕Λ鈧弻?backend/.env 娑?PG_ENABLE / PG_DATABASE_URL",
+        }
+    await ping_pg(pg_engine)
+    has_vector = await check_pgvector_extension(pg_engine)
+    return {"ok": True, "db": "postgresql", "enabled": True, "pgvector": has_vector}
+
+
+@app.get("/api/notes")
+async def get_notes(current_user: User = Depends(get_current_user)):
+    async with session_maker() as session:
+        result = await session.execute(
+            select(Note).where(Note.user_id == current_user.user_id).order_by(desc(Note.updated_at))
+        )
+        notes = result.scalars().all()
+        return [
+            {
+                "note_id": note.note_id,
+                "title": note.title,
+                "updated_at": note.updated_at.isoformat() if note.updated_at else None,
+            }
+            for note in notes
+        ]
+
+
+@app.post("/api/notes")
+async def create_note(payload: NoteCreateRequest, current_user: User = Depends(get_current_user)):
+    async with session_maker() as session:
+        note = Note(
+            user_id=current_user.user_id,
+            title=payload.title.strip() or "未命名笔记",
+            content_md=payload.content_md,
+        )
+        session.add(note)
+        await session.commit()
+        await session.refresh(note)
+        await sync_note_links(session, note.note_id, current_user.user_id, note.content_md)
+        await session.commit()
+        return {
+            "note_id": note.note_id,
+            "title": note.title,
+            "content_md": note.content_md,
+            "updated_at": note.updated_at.isoformat() if note.updated_at else None,
+        }
+
+
+@app.get("/api/notes/{note_id}")
+async def get_note(note_id: int, current_user: User = Depends(get_current_user)):
+    async with session_maker() as session:
+        result = await session.execute(
+            select(Note).where(Note.note_id == note_id, Note.user_id == current_user.user_id)
+        )
+        note = result.scalar_one_or_none()
+        if note is None:
+            raise HTTPException(status_code=404, detail="笔记不存在")
+        return {
+            "note_id": note.note_id,
+            "title": note.title,
+            "content_md": note.content_md,
+            "updated_at": note.updated_at.isoformat() if note.updated_at else None,
+        }
+
+
+@app.put("/api/notes/{note_id}")
+async def update_note(note_id: int, payload: NoteUpdateRequest, current_user: User = Depends(get_current_user)):
+    async with session_maker() as session:
+        result = await session.execute(
+            select(Note).where(Note.note_id == note_id, Note.user_id == current_user.user_id)
+        )
+        note = result.scalar_one_or_none()
+        if note is None:
+            raise HTTPException(status_code=404, detail="笔记不存在")
+
+        note.title = payload.title.strip() or "未命名笔记"
+        note.content_md = payload.content_md
+        await sync_note_links(session, note.note_id, current_user.user_id, note.content_md)
+        await session.commit()
+        await session.refresh(note)
+        return {
+            "note_id": note.note_id,
+            "title": note.title,
+            "content_md": note.content_md,
+            "updated_at": note.updated_at.isoformat() if note.updated_at else None,
+        }
+
+
+@app.delete("/api/notes/{note_id}")
+async def delete_note(note_id: int, current_user: User = Depends(get_current_user)):
+    async with session_maker() as session:
+        result = await session.execute(
+            select(Note).where(Note.note_id == note_id, Note.user_id == current_user.user_id)
+        )
+        note = result.scalar_one_or_none()
+        if note is None:
+            raise HTTPException(status_code=404, detail="笔记不存在")
+
+        await session.execute(
+            delete(NoteLink).where(
+                NoteLink.user_id == current_user.user_id,
+                (NoteLink.source_note_id == note_id) | (NoteLink.target_note_id == note_id),
+            )
+        )
+        await session.delete(note)
+        await session.commit()
+        return {"ok": True}
+
+
+@app.get("/api/notes/{note_id}/links")
+async def get_note_links(note_id: int, current_user: User = Depends(get_current_user)):
+    async with session_maker() as session:
+        note_result = await session.execute(
+            select(Note).where(Note.note_id == note_id, Note.user_id == current_user.user_id)
+        )
+        note = note_result.scalar_one_or_none()
+        if note is None:
+            raise HTTPException(status_code=404, detail="笔记不存在")
+
+        out_result = await session.execute(
+            select(Note.note_id, Note.title)
+            .join(NoteLink, Note.note_id == NoteLink.target_note_id)
+            .where(
+                NoteLink.user_id == current_user.user_id,
+                NoteLink.source_note_id == note_id,
+            )
+            .order_by(Note.updated_at.desc())
+        )
+        in_result = await session.execute(
+            select(Note.note_id, Note.title)
+            .join(NoteLink, Note.note_id == NoteLink.source_note_id)
+            .where(
+                NoteLink.user_id == current_user.user_id,
+                NoteLink.target_note_id == note_id,
+            )
+            .order_by(Note.updated_at.desc())
+        )
+        outgoing = [{"note_id": int(row.note_id), "title": row.title} for row in out_result.all()]
+        incoming = [{"note_id": int(row.note_id), "title": row.title} for row in in_result.all()]
+        return {"outgoing": outgoing, "incoming": incoming}
+
+
+@app.get("/api/graph/links")
+async def get_graph_links(current_user: User = Depends(get_current_user)):
+    """
+    返回关系图谱所需数据：nodes + edges。
+    - nodes：当前用户全部笔记
+    - edges：当前用户全部双向链接关系（note_links）
+    """
+    async with session_maker() as session:
+        notes_result = await session.execute(
+            select(Note.note_id, Note.title).where(Note.user_id == current_user.user_id)
+        )
+        note_rows = notes_result.all()
+        nodes = [{"note_id": int(row.note_id), "title": row.title} for row in note_rows]
+
+        note_id_set = {n["note_id"] for n in nodes}
+
+        edges_result = await session.execute(
+            select(NoteLink.source_note_id, NoteLink.target_note_id).where(NoteLink.user_id == current_user.user_id)
+        )
+        edge_rows = edges_result.all()
+        edges = [
+            {
+                "source_note_id": int(row.source_note_id),
+                "target_note_id": int(row.target_note_id),
+            }
+            for row in edge_rows
+            if int(row.source_note_id) in note_id_set and int(row.target_note_id) in note_id_set
+        ]
+
+        return {"nodes": nodes, "edges": edges}
+
+
+@app.get("/api/notes/{note_id}/chat-sessions")
+async def get_chat_sessions(note_id: int, current_user: User = Depends(get_current_user)):
+    async with session_maker() as session:
+        note_result = await session.execute(
+            select(Note).where(Note.note_id == note_id, Note.user_id == current_user.user_id)
+        )
+        note = note_result.scalar_one_or_none()
+        if note is None:
+            raise HTTPException(status_code=404, detail="笔记不存在")
+
+        result = await session.execute(
+            select(NoteChatSession)
+            .where(NoteChatSession.note_id == note_id, NoteChatSession.user_id == current_user.user_id)
+            .order_by(desc(NoteChatSession.updated_at))
+        )
+        sessions = result.scalars().all()
+        return [
+            {
+                "session_id": item.session_id,
+                "session_title": item.session_title,
+                "updated_at": item.updated_at.isoformat() if item.updated_at else None,
+            }
+            for item in sessions
+        ]
+
+
+@app.post("/api/notes/{note_id}/chat-sessions")
+async def create_chat_session(
+    note_id: int, payload: ChatSessionCreateRequest, current_user: User = Depends(get_current_user)
+):
+    async with session_maker() as session:
+        note_result = await session.execute(
+            select(Note).where(Note.note_id == note_id, Note.user_id == current_user.user_id)
+        )
+        note = note_result.scalar_one_or_none()
+        if note is None:
+            raise HTTPException(status_code=404, detail="笔记不存在")
+
+        chat_session = NoteChatSession(
+            note_id=note_id,
+            user_id=current_user.user_id,
+            session_title=payload.session_title.strip() or "新会话",
+        )
+        session.add(chat_session)
+        await session.commit()
+        await session.refresh(chat_session)
+        return {
+            "session_id": chat_session.session_id,
+            "session_title": chat_session.session_title,
+            "updated_at": chat_session.updated_at.isoformat() if chat_session.updated_at else None,
+        }
+
+
+@app.put("/api/chat-sessions/{session_id}")
+async def rename_chat_session(
+    session_id: int, payload: ChatSessionRenameRequest, current_user: User = Depends(get_current_user)
+):
+    async with session_maker() as session:
+        result = await session.execute(
+            select(NoteChatSession).where(
+                NoteChatSession.session_id == session_id,
+                NoteChatSession.user_id == current_user.user_id,
+            )
+        )
+        chat_session = result.scalar_one_or_none()
+        if chat_session is None:
+            raise HTTPException(status_code=404, detail="会话不存在")
+
+        chat_session.session_title = payload.session_title.strip() or "未命名会话"
+        chat_session.updated_at = func.now()
+        await session.commit()
+        await session.refresh(chat_session)
+        return {
+            "session_id": chat_session.session_id,
+            "session_title": chat_session.session_title,
+            "updated_at": chat_session.updated_at.isoformat() if chat_session.updated_at else None,
+        }
+
+
+@app.delete("/api/chat-sessions/{session_id}")
+async def delete_chat_session(session_id: int, current_user: User = Depends(get_current_user)):
+    async with session_maker() as session:
+        result = await session.execute(
+            select(NoteChatSession).where(
+                NoteChatSession.session_id == session_id,
+                NoteChatSession.user_id == current_user.user_id,
+            )
+        )
+        chat_session = result.scalar_one_or_none()
+        if chat_session is None:
+            raise HTTPException(status_code=404, detail="会话不存在")
+
+        await session.delete(chat_session)
+        await session.commit()
+        return {"ok": True}
+
+
+@app.post("/api/chat-sessions/{session_id}/auto-title")
+async def auto_title_chat_session(
+    session_id: int, payload: ChatSessionAutoTitleRequest, current_user: User = Depends(get_current_user)
+):
+    async with session_maker() as session:
+        result = await session.execute(
+            select(NoteChatSession).where(
+                NoteChatSession.session_id == session_id,
+                NoteChatSession.user_id == current_user.user_id,
+            )
+        )
+        chat_session = result.scalar_one_or_none()
+        if chat_session is None:
+            raise HTTPException(status_code=404, detail="会话不存在")
+
+        current_title = (chat_session.session_title or "").strip()
+        auto_named = current_title.startswith("会话") or current_title in {"新会话", "未命名会话"}
+        if not payload.force and not auto_named:
+            return {
+                "session_id": chat_session.session_id,
+                "session_title": chat_session.session_title,
+                "skipped": True,
+            }
+
+        client = build_openai_client()
+        model_name = os.getenv("LLM_MODEL", "deepseek-chat").strip()
+        compact_messages = payload.messages[-8:] if payload.messages else []
+        messages_text = "\n".join(
+            [f"{item.role}: {item.content}" for item in compact_messages]
+        )
+
+        response = await client.chat.completions.create(
+            model=model_name,
+            stream=False,
+            temperature=0.2,
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "你是会话标题生成器。请根据对话内容生成一个8到12个中文字符的会话标题。"
+                        "只返回标题本身，不要标点，不要解释。"
+                    ),
+                },
+                {"role": "user", "content": messages_text or "新会话"},
+            ],
+        )
+        raw_title = (response.choices[0].message.content or "").strip()
+        clean_title = "".join(raw_title.splitlines()).strip("：:，,。.!！？? ")
+        if not clean_title:
+            clean_title = "智能会话"
+        if len(clean_title) > 12:
+            clean_title = clean_title[:12]
+
+        chat_session.session_title = clean_title
+        chat_session.updated_at = func.now()
+        await session.commit()
+        await session.refresh(chat_session)
+        return {
+            "session_id": chat_session.session_id,
+            "session_title": chat_session.session_title,
+            "skipped": False,
+        }
+
+
+@app.get("/api/chat-sessions/{session_id}/messages")
+async def get_chat_session_messages(session_id: int, current_user: User = Depends(get_current_user)):
+    async with session_maker() as session:
+        session_result = await session.execute(
+            select(NoteChatSession).where(
+                NoteChatSession.session_id == session_id,
+                NoteChatSession.user_id == current_user.user_id,
+            )
+        )
+        chat_session = session_result.scalar_one_or_none()
+        if chat_session is None:
+            raise HTTPException(status_code=404, detail="会话不存在")
+
+        msg_result = await session.execute(
+            select(NoteChatMessage)
+            .where(NoteChatMessage.session_id == session_id)
+            .order_by(NoteChatMessage.created_at.asc())
+        )
+        messages = msg_result.scalars().all()
+        return {
+            "session_id": chat_session.session_id,
+            "session_title": chat_session.session_title,
+            "messages": [
+                {"role": item.role, "content": item.content}
+                for item in messages
+            ],
+        }
+
+
+@app.put("/api/chat-sessions/{session_id}/messages")
+async def update_chat_session_messages(
+    session_id: int, payload: ChatSessionMessagesUpdateRequest, current_user: User = Depends(get_current_user)
+):
+    async with session_maker() as session:
+        session_result = await session.execute(
+            select(NoteChatSession).where(
+                NoteChatSession.session_id == session_id,
+                NoteChatSession.user_id == current_user.user_id,
+            )
+        )
+        chat_session = session_result.scalar_one_or_none()
+        if chat_session is None:
+            raise HTTPException(status_code=404, detail="会话不存在")
+
+        await session.execute(
+            NoteChatMessage.__table__.delete().where(NoteChatMessage.session_id == session_id)
+        )
+        for msg in payload.messages:
+            session.add(
+                NoteChatMessage(
+                    session_id=session_id,
+                    role=msg.role,
+                    content=msg.content,
+                )
+            )
+
+        chat_session.updated_at = func.now()
+        await session.commit()
+        return {"ok": True}
+
+
+@app.get("/api/notes/{note_id}/chat-history")
+async def get_note_chat_history(note_id: int, current_user: User = Depends(get_current_user)):
+    async with session_maker() as session:
+        result = await session.execute(
+            select(Note).where(Note.note_id == note_id, Note.user_id == current_user.user_id)
+        )
+        note = result.scalar_one_or_none()
+        if note is None:
+            raise HTTPException(status_code=404, detail="笔记不存在")
+
+        try:
+            messages = json.loads(note.ai_chat_history or "[]")
+            if not isinstance(messages, list):
+                messages = []
+        except json.JSONDecodeError:
+            messages = []
+        return {"messages": messages}
+
+
+@app.put("/api/notes/{note_id}/chat-history")
+async def update_note_chat_history(
+    note_id: int, payload: ChatHistoryRequest, current_user: User = Depends(get_current_user)
+):
+    async with session_maker() as session:
+        result = await session.execute(
+            select(Note).where(Note.note_id == note_id, Note.user_id == current_user.user_id)
+        )
+        note = result.scalar_one_or_none()
+        if note is None:
+            raise HTTPException(status_code=404, detail="笔记不存在")
+
+        note.ai_chat_history = json.dumps(
+            [{"role": msg.role, "content": msg.content} for msg in payload.messages],
+            ensure_ascii=False,
+        )
+        await session.commit()
+        return {"ok": True}
+
+
+def build_openai_client() -> AsyncOpenAI:
+    llm_api_key = os.getenv("LLM_API_KEY", "").strip()
+    llm_base_url = os.getenv("LLM_BASE_URL", "").strip()
+    if not llm_api_key or not llm_base_url:
+        raise HTTPException(
+            status_code=500,
+            detail="LLM_API_KEY 或 LLM_BASE_URL 未配置，请先检查 backend/.env",
+        )
+    return AsyncOpenAI(api_key=llm_api_key, base_url=llm_base_url)
+
+
+def vector_literal(values: list[float]) -> str:
+    return "[" + ",".join(f"{float(v):.8f}" for v in values) + "]"
+
+
+async def create_embedding(text_content: str) -> list[float]:
+    content = (text_content or "").strip()
+    if not content:
+        return []
+    # MVP：限制文本长度，避免 embedding 请求过大。
+    content = content[:8000]
+    model = get_local_embedding_model()
+    embedding = await asyncio.to_thread(
+        model.encode,
+        content,
+        normalize_embeddings=True,
+    )
+    if embedding is None:
+        return []
+    return [float(x) for x in embedding.tolist()]
+
+
+def sse_event(payload: dict) -> str:
+    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+def try_parse_json_object(raw_text: str) -> dict:
+    text = (raw_text or "").strip()
+    if not text:
+        return {}
+    try:
+        return json.loads(text)
+    except Exception:
+        pass
+
+    start = text.find("{")
+    end = text.rfind("}")
+    if start == -1 or end == -1 or end <= start:
+        return {}
+    snippet = text[start : end + 1]
+    try:
+        return json.loads(snippet)
+    except Exception:
+        return {}
+
+
+@app.post("/api/agent/chat")
+async def agent_chat(payload: AgentChatRequest, _: User = Depends(get_current_user)):
+    client = build_openai_client()
+    model_name = os.getenv("LLM_MODEL", "deepseek-chat").strip()
+    system_prompt = (
+        "你是一个智能伴写助手。请优先依据用户提供的笔记内容回答问题或进行润色、总结。"
+        "如果用户问题与笔记有关，先基于笔记作答，不要忽略笔记上下文。"
+    )
+    assistant_mode = (payload.assistant_mode or "dialogue").strip().lower()
+    scene_mode = (payload.scene_mode or "study").strip().lower()
+
+    assistant_mode_prompt = (
+        "当前为【智能伴写】模式：优先给出结构化建议，如错别字、语病、表达优化和补充段落。"
+        if assistant_mode == "assist"
+        else "当前为【对话】模式：优先直接回答用户问题，保持自然交流。"
+    )
+    scene_mode_prompt = (
+        "当前为【日记】场景：语气更温和，强调情绪支持、陪伴和可执行建议。"
+        if scene_mode == "diary"
+        else "当前为【学习】场景：强调知识讲解、概念拆解和例子说明。"
+    )
+    mode_snapshot_prompt = (
+        f"当前模式快照：功能模式={'智能伴写' if assistant_mode == 'assist' else '对话模式'}；"
+        f"场景模式={'日记模式' if scene_mode == 'diary' else '学习模式'}。"
+        "如果用户询问“你现在是什么模式”，请在第一句话中明确复述这个快照。"
+    )
+
+    composed_messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "system", "content": assistant_mode_prompt},
+        {"role": "system", "content": scene_mode_prompt},
+        {"role": "system", "content": mode_snapshot_prompt},
+        {
+            "role": "system",
+            "content": f"当前笔记全文如下：\n{payload.current_note_content}",
+        },
+    ]
+    for msg in payload.messages:
+        composed_messages.append(
+            {
+                "role": msg.role,
+                "content": msg.content,
+            }
+        )
+
+    async def event_generator() -> AsyncGenerator[str, None]:
+        try:
+            stream = await client.chat.completions.create(
+                model=model_name,
+                messages=composed_messages,
+                stream=True,
+                temperature=0.7,
+            )
+            # 閺嶇绺惧ù浣哥础闁槒绶敍姘槨閹峰灝鍩屾稉鈧稉?token 鐏忚京鐝涢崚缁樺腹闁胶绮伴崜宥囶伂閿涘苯鐤勯悳鎵斥偓婊勫ⅵ鐎涙婧€閳ユ繃鏅ラ弸婧库偓?
+            async for chunk in stream:
+                delta = chunk.choices[0].delta.content if chunk.choices else None
+                if delta:
+                    yield sse_event({"type": "token", "content": delta})
+            yield sse_event({"type": "done"})
+        except Exception as error:
+            yield sse_event({"type": "error", "content": str(error)})
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+        },
+    )
+
+
+@app.post("/api/agent/proofread/typos")
+async def proofread_typos(payload: TypoProofreadRequest, _: User = Depends(get_current_user)):
+    content = (payload.note_content or "").strip()
+    if not content:
+        return {"issues": []}
+
+    client = build_openai_client()
+    model_name = os.getenv("LLM_MODEL", "deepseek-chat").strip()
+    title = (payload.note_title or "").strip()
+
+    system_prompt = (
+        "你是中文文本校对助手。只做“错别字/错词/明显笔误”检测，不做大段改写。"
+        "输出必须是严格 JSON，不要输出 Markdown 代码块。"
+    )
+    user_prompt = (
+        "请检查下面文本中的错别字或明显笔误，返回 JSON 对象，格式如下：\n"
+        '{ "issues": ['
+        '{ "wrong": "原错误文本", "suggestion": "建议替换文本", "start": 12, "end": 14, "explanation": "简短原因" }'
+        "] }\n"
+        "要求：\n"
+        "1) start/end 是基于“正文”字符串的 0-based 半开区间 [start,end)。\n"
+        "2) 只返回有把握的错误，最多 20 条。\n"
+        "3) 若没有问题，返回 {\"issues\":[]}。\n"
+        "4) 不要输出除 JSON 之外的任何文字。\n\n"
+        f"标题：{title or '未命名'}\n"
+        f"正文：\n{content}"
+    )
+
+    try:
+        completion = await client.chat.completions.create(
+            model=model_name,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            stream=False,
+            temperature=0.1,
+        )
+    except Exception as error:
+        raise HTTPException(status_code=502, detail=f"校对请求失败：{error}")
+
+    raw_text = ""
+    if completion.choices and completion.choices[0].message:
+        raw_text = completion.choices[0].message.content or ""
+    parsed = try_parse_json_object(raw_text)
+    raw_issues = parsed.get("issues", []) if isinstance(parsed, dict) else []
+    if not isinstance(raw_issues, list):
+        raw_issues = []
+
+    issues: list[dict] = []
+    for item in raw_issues[:20]:
+        if not isinstance(item, dict):
+            continue
+        wrong = str(item.get("wrong", "")).strip()
+        suggestion = str(item.get("suggestion", "")).strip()
+        explanation = str(item.get("explanation", "")).strip()
+        start = item.get("start", -1)
+        end = item.get("end", -1)
+        if not wrong or not suggestion or wrong == suggestion:
+            continue
+        if not isinstance(start, int):
+            start = -1
+        if not isinstance(end, int):
+            end = -1
+        issues.append(
+            {
+                "wrong": wrong,
+                "suggestion": suggestion,
+                "start": start,
+                "end": end,
+                "explanation": explanation,
+            }
+        )
+
+    return {"issues": issues}
+
+
+@app.post("/api/agent/proofread/grammar")
+async def proofread_grammar(payload: GrammarProofreadRequest, _: User = Depends(get_current_user)):
+    content = (payload.note_content or "").strip()
+    if not content:
+        return {"issues": []}
+
+    client = build_openai_client()
+    model_name = os.getenv("LLM_MODEL", "deepseek-chat").strip()
+    title = (payload.note_title or "").strip()
+
+    system_prompt = (
+        "你是中文病句校对助手。专注识别语序不当、搭配不当、成分残缺、指代不清等病句。"
+        "输出必须是严格 JSON，不要输出 Markdown 代码块。"
+    )
+    user_prompt = (
+        "请检查下面文本中的病句，返回 JSON 对象，格式如下：\n"
+        '{ "issues": ['
+        '{ "original": "原句或问题片段", "suggestion": "建议改写", "start": 12, "end": 20, "explanation": "简短原因" }'
+        "] }\n"
+        "要求：\n"
+        "1) start/end 是基于“正文”字符串的 0-based 半开区间 [start,end)。\n"
+        "2) 仅返回你有把握的病句，最多 20 条。\n"
+        "3) 若没有问题，返回 {\"issues\":[]}。\n"
+        "4) 不要输出除 JSON 之外的任何文字。\n\n"
+        f"标题：{title or '未命名'}\n"
+        f"正文：\n{content}"
+    )
+
+    try:
+        completion = await client.chat.completions.create(
+            model=model_name,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            stream=False,
+            temperature=0.2,
+        )
+    except Exception as error:
+        raise HTTPException(status_code=502, detail=f"病句检测失败：{error}")
+
+    raw_text = ""
+    if completion.choices and completion.choices[0].message:
+        raw_text = completion.choices[0].message.content or ""
+    parsed = try_parse_json_object(raw_text)
+    raw_issues = parsed.get("issues", []) if isinstance(parsed, dict) else []
+    if not isinstance(raw_issues, list):
+        raw_issues = []
+
+    issues: list[dict] = []
+    for item in raw_issues[:20]:
+        if not isinstance(item, dict):
+            continue
+        original = str(item.get("original", "")).strip()
+        suggestion = str(item.get("suggestion", "")).strip()
+        explanation = str(item.get("explanation", "")).strip()
+        start = item.get("start", -1)
+        end = item.get("end", -1)
+        if not original or not suggestion or original == suggestion:
+            continue
+        if not isinstance(start, int):
+            start = -1
+        if not isinstance(end, int):
+            end = -1
+        issues.append(
+            {
+                "original": original,
+                "suggestion": suggestion,
+                "start": start,
+                "end": end,
+                "explanation": explanation,
+            }
+        )
+
+    return {"issues": issues}
+
+
+@app.post("/api/agent/augment-note")
+async def augment_note(payload: NoteAugmentRequest, _: User = Depends(get_current_user)):
+    content = (payload.note_content or "").strip()
+    if not content:
+        raise HTTPException(status_code=400, detail="正文为空，请先输入笔记内容")
+
+    client = build_openai_client()
+    model_name = os.getenv("LLM_MODEL", "deepseek-chat").strip()
+
+    assistant_mode = (payload.assistant_mode or "assist").strip().lower()
+    scene_mode = (payload.scene_mode or "study").strip().lower()
+    user_prompt = (payload.user_prompt or "").strip()
+    note_title = (payload.note_title or "").strip()
+
+    if assistant_mode == "assist":
+        assistant_hint = "当前是智能伴写模式：请输出可直接放入笔记的补充内容。"
+    else:
+        assistant_hint = "当前是对话模式：请仍输出可直接放入笔记的补充内容，但更偏解释型。"
+
+    if scene_mode == "diary":
+        scene_hint = (
+            "当前是日记模式：语气温和，有同理心，先认可用户感受，再给出简短可执行建议。"
+        )
+    else:
+        scene_hint = (
+            "当前是学习模式：给出结构化知识点、简短总结、必要时用要点列表。"
+        )
+
+    prompt_hint = (
+        f"用户提示词：{user_prompt}"
+        if user_prompt
+        else "用户未提供额外提示词，请基于正文自动给出最有价值的补充。"
+    )
+
+    system_prompt = (
+        "你是笔记软件中的智能伴写助手。你的输出会被直接追加到用户正文下方的 AI 补充区。"
+        "要求：仅输出 Markdown 正文，不要输出代码块围栏，不要包含“以下是”之类客套开场。"
+        "控制在 120-260 字，内容具体，不空泛。"
+    )
+    user_message = (
+        f"{assistant_hint}\n"
+        f"{scene_hint}\n"
+        f"{prompt_hint}\n\n"
+        f"笔记标题：{note_title or '未命名笔记'}\n"
+        f"笔记正文：\n{content}"
+    )
+
+    try:
+        completion = await client.chat.completions.create(
+            model=model_name,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_message},
+            ],
+            stream=False,
+            temperature=0.7,
+        )
+    except Exception as error:
+        raise HTTPException(status_code=502, detail=f"生成补充失败：{error}")
+
+    text = ""
+    if completion.choices and completion.choices[0].message:
+        text = (completion.choices[0].message.content or "").strip()
+    if not text:
+        raise HTTPException(status_code=502, detail="生成补充失败：模型返回为空")
+
+    return {"supplement_markdown": text}
+
+
+@app.post("/api/rag/recommend-related")
+async def rag_recommend_related(payload: RagRecommendRequest, current_user: User = Depends(get_current_user)):
+    if pg_engine is None or pg_session_maker is None:
+        raise HTTPException(status_code=400, detail="PostgreSQL 未启用，无法执行 RAG 检索")
+
+    has_vector = await check_pgvector_extension(pg_engine)
+    if not has_vector:
+        raise HTTPException(status_code=400, detail="pgvector 扩展未安装，无法执行 RAG 检索")
+
+    content = (payload.note_content or "").strip()
+    if not content:
+        return {
+            "related_notes": [],
+            "message": "当前笔记内容为空，无法推荐相关文章",
+        }
+
+    threshold = float(payload.similarity_threshold or 0.75)
+    threshold = min(max(threshold, 0.0), 1.0)
+    max_results = int(payload.max_results or 3)
+    max_results = min(max(max_results, 1), 3)
+
+    if local_embedding_model is None and local_embedding_model_error:
+        raise HTTPException(
+            status_code=502,
+            detail=(
+                "本地 embedding 模型加载失败，请先确保可下载 "
+                f"{LOCAL_EMBEDDING_MODEL_NAME}（或配置 HuggingFace 网络访问）后重试。"
+            ),
+        )
+
+    try:
+        embedding = await create_embedding(content)
+    except Exception as error:
+        raise HTTPException(status_code=502, detail=f"生成本地向量失败：{error}")
+    if not embedding:
+        return {"related_notes": [], "message": "未生成有效向量，暂时无法推荐"}
+
+    async with pg_session_maker() as pg_session:
+        await pg_session.execute(delete(NoteEmbeddingChunk).where(NoteEmbeddingChunk.note_id == payload.note_id))
+        pg_session.add(
+            NoteEmbeddingChunk(
+                note_id=payload.note_id,
+                chunk_index=0,
+                content=content[:1200],
+                embedding=embedding,
+            )
+        )
+        await pg_session.commit()
+
+        literal = vector_literal(embedding)
+        result = await pg_session.execute(
+            text(
+                """
+                SELECT note_id, (embedding <=> CAST(:query_vec AS vector)) AS distance
+                FROM note_embedding_chunks
+                WHERE note_id <> :current_note_id
+                  AND embedding IS NOT NULL
+                ORDER BY embedding <=> CAST(:query_vec AS vector)
+                LIMIT :candidate_limit
+                """
+            ),
+            {
+                "query_vec": literal,
+                "current_note_id": payload.note_id,
+                "candidate_limit": 50,
+            },
+        )
+        rows = result.fetchall()
+
+    candidate_scores: dict[int, float] = {}
+    for row in rows:
+        note_id = int(row.note_id)
+        distance = float(row.distance)
+        similarity = 1.0 - distance
+        if similarity < threshold:
+            continue
+        prev = candidate_scores.get(note_id)
+        if prev is None or similarity > prev:
+            candidate_scores[note_id] = similarity
+
+    if not candidate_scores:
+        return {
+            "related_notes": [],
+            "message": "您的想法很新颖，暂时没有相关的文章哦。",
+        }
+
+    ordered_ids = sorted(candidate_scores.keys(), key=lambda x: candidate_scores[x], reverse=True)
+
+    async with session_maker() as session:
+        notes_result = await session.execute(
+            select(Note.note_id, Note.title).where(
+                Note.user_id == current_user.user_id,
+                Note.note_id.in_(ordered_ids),
+            )
+        )
+        note_rows = notes_result.all()
+
+    title_map = {int(row.note_id): str(row.title) for row in note_rows}
+    related_notes: list[dict] = []
+    for note_id in ordered_ids:
+        title = title_map.get(note_id)
+        if not title:
+            continue
+        related_notes.append(
+            {
+                "note_id": note_id,
+                "title": title,
+                "similarity": round(candidate_scores[note_id], 4),
+            }
+        )
+        if len(related_notes) >= max_results:
+            break
+
+    if not related_notes:
+        return {
+            "related_notes": [],
+            "message": "您的想法很新颖，暂时没有相关的文章哦。",
+        }
+
+    return {
+        "related_notes": related_notes,
+        "message": f"AI小助手发现这篇文章和这 {len(related_notes)} 篇文章有关联哦~",
+    }
+
