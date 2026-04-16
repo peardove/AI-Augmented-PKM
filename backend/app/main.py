@@ -21,10 +21,11 @@ from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from openai import AsyncOpenAI
 from pydantic import BaseModel
-from sqlalchemy import desc, func, select
+from sqlalchemy import delete, desc, func, select
 
 from .db import (
     Note,
+    NoteLink,
     NoteChatMessage,
     NoteChatSession,
     User,
@@ -102,6 +103,26 @@ class ChatMessage(BaseModel):
 class AgentChatRequest(BaseModel):
     messages: list[ChatMessage]
     current_note_content: str
+    assistant_mode: str = "dialogue"
+    scene_mode: str = "study"
+
+
+class TypoProofreadRequest(BaseModel):
+    note_title: str = ""
+    note_content: str
+
+
+class GrammarProofreadRequest(BaseModel):
+    note_title: str = ""
+    note_content: str
+
+
+class NoteAugmentRequest(BaseModel):
+    note_title: str = ""
+    note_content: str
+    user_prompt: str = ""
+    assistant_mode: str = "assist"
+    scene_mode: str = "study"
 
 
 class ChatHistoryRequest(BaseModel):
@@ -139,6 +160,57 @@ class AuthLoginRequest(BaseModel):
 class AuthChangePasswordRequest(BaseModel):
     old_password: str
     new_password: str
+
+
+WIKILINK_PATTERN = re.compile(r"\[\[([^\[\]\n]+?)\]\]")
+
+
+def extract_wikilink_titles(content_md: str) -> list[str]:
+    titles: list[str] = []
+    seen: set[str] = set()
+    for match in WIKILINK_PATTERN.finditer(content_md or ""):
+        title = match.group(1).strip()
+        if not title:
+            continue
+        norm = title.casefold()
+        if norm in seen:
+            continue
+        seen.add(norm)
+        titles.append(title)
+    return titles
+
+
+async def sync_note_links(session, note_id: int, user_id: int, content_md: str) -> None:
+    await session.execute(
+        delete(NoteLink).where(
+            NoteLink.user_id == user_id,
+            NoteLink.source_note_id == note_id,
+        )
+    )
+    titles = extract_wikilink_titles(content_md)
+    if not titles:
+        return
+
+    result = await session.execute(
+        select(Note.note_id, Note.title).where(
+            Note.user_id == user_id,
+            Note.title.in_(titles),
+        )
+    )
+    matched = result.all()
+    title_to_note_id = {str(row.title).casefold(): int(row.note_id) for row in matched}
+
+    for title in titles:
+        target_id = title_to_note_id.get(title.casefold())
+        if not target_id or target_id == note_id:
+            continue
+        session.add(
+            NoteLink(
+                user_id=user_id,
+                source_note_id=note_id,
+                target_note_id=target_id,
+            )
+        )
 
 
 def validate_username(username: str) -> None:
@@ -355,6 +427,8 @@ async def create_note(payload: NoteCreateRequest, current_user: User = Depends(g
         session.add(note)
         await session.commit()
         await session.refresh(note)
+        await sync_note_links(session, note.note_id, current_user.user_id, note.content_md)
+        await session.commit()
         return {
             "note_id": note.note_id,
             "title": note.title,
@@ -392,6 +466,7 @@ async def update_note(note_id: int, payload: NoteUpdateRequest, current_user: Us
 
         note.title = payload.title.strip() or "未命名笔记"
         note.content_md = payload.content_md
+        await sync_note_links(session, note.note_id, current_user.user_id, note.content_md)
         await session.commit()
         await session.refresh(note)
         return {
@@ -412,9 +487,48 @@ async def delete_note(note_id: int, current_user: User = Depends(get_current_use
         if note is None:
             raise HTTPException(status_code=404, detail="笔记不存在")
 
+        await session.execute(
+            delete(NoteLink).where(
+                NoteLink.user_id == current_user.user_id,
+                (NoteLink.source_note_id == note_id) | (NoteLink.target_note_id == note_id),
+            )
+        )
         await session.delete(note)
         await session.commit()
         return {"ok": True}
+
+
+@app.get("/api/notes/{note_id}/links")
+async def get_note_links(note_id: int, current_user: User = Depends(get_current_user)):
+    async with session_maker() as session:
+        note_result = await session.execute(
+            select(Note).where(Note.note_id == note_id, Note.user_id == current_user.user_id)
+        )
+        note = note_result.scalar_one_or_none()
+        if note is None:
+            raise HTTPException(status_code=404, detail="笔记不存在")
+
+        out_result = await session.execute(
+            select(Note.note_id, Note.title)
+            .join(NoteLink, Note.note_id == NoteLink.target_note_id)
+            .where(
+                NoteLink.user_id == current_user.user_id,
+                NoteLink.source_note_id == note_id,
+            )
+            .order_by(Note.updated_at.desc())
+        )
+        in_result = await session.execute(
+            select(Note.note_id, Note.title)
+            .join(NoteLink, Note.note_id == NoteLink.source_note_id)
+            .where(
+                NoteLink.user_id == current_user.user_id,
+                NoteLink.target_note_id == note_id,
+            )
+            .order_by(Note.updated_at.desc())
+        )
+        outgoing = [{"note_id": int(row.note_id), "title": row.title} for row in out_result.all()]
+        incoming = [{"note_id": int(row.note_id), "title": row.title} for row in in_result.all()]
+        return {"outgoing": outgoing, "incoming": incoming}
 
 
 @app.get("/api/notes/{note_id}/chat-sessions")
@@ -693,6 +807,26 @@ def sse_event(payload: dict) -> str:
     return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
+def try_parse_json_object(raw_text: str) -> dict:
+    text = (raw_text or "").strip()
+    if not text:
+        return {}
+    try:
+        return json.loads(text)
+    except Exception:
+        pass
+
+    start = text.find("{")
+    end = text.rfind("}")
+    if start == -1 or end == -1 or end <= start:
+        return {}
+    snippet = text[start : end + 1]
+    try:
+        return json.loads(snippet)
+    except Exception:
+        return {}
+
+
 @app.post("/api/agent/chat")
 async def agent_chat(payload: AgentChatRequest, _: User = Depends(get_current_user)):
     client = build_openai_client()
@@ -701,8 +835,30 @@ async def agent_chat(payload: AgentChatRequest, _: User = Depends(get_current_us
         "你是一个智能伴写助手。请优先依据用户提供的笔记内容回答问题或进行润色、总结。"
         "如果用户问题与笔记有关，先基于笔记作答，不要忽略笔记上下文。"
     )
+    assistant_mode = (payload.assistant_mode or "dialogue").strip().lower()
+    scene_mode = (payload.scene_mode or "study").strip().lower()
+
+    assistant_mode_prompt = (
+        "当前为【智能伴写】模式：优先给出结构化建议，如错别字、语病、表达优化和补充段落。"
+        if assistant_mode == "assist"
+        else "当前为【对话】模式：优先直接回答用户问题，保持自然交流。"
+    )
+    scene_mode_prompt = (
+        "当前为【日记】场景：语气更温和，强调情绪支持、陪伴和可执行建议。"
+        if scene_mode == "diary"
+        else "当前为【学习】场景：强调知识讲解、概念拆解和例子说明。"
+    )
+    mode_snapshot_prompt = (
+        f"当前模式快照：功能模式={'智能伴写' if assistant_mode == 'assist' else '对话模式'}；"
+        f"场景模式={'日记模式' if scene_mode == 'diary' else '学习模式'}。"
+        "如果用户询问“你现在是什么模式”，请在第一句话中明确复述这个快照。"
+    )
+
     composed_messages = [
         {"role": "system", "content": system_prompt},
+        {"role": "system", "content": assistant_mode_prompt},
+        {"role": "system", "content": scene_mode_prompt},
+        {"role": "system", "content": mode_snapshot_prompt},
         {
             "role": "system",
             "content": f"当前笔记全文如下：\n{payload.current_note_content}",
@@ -741,4 +897,227 @@ async def agent_chat(payload: AgentChatRequest, _: User = Depends(get_current_us
             "Connection": "keep-alive",
         },
     )
+
+
+@app.post("/api/agent/proofread/typos")
+async def proofread_typos(payload: TypoProofreadRequest, _: User = Depends(get_current_user)):
+    content = (payload.note_content or "").strip()
+    if not content:
+        return {"issues": []}
+
+    client = build_openai_client()
+    model_name = os.getenv("LLM_MODEL", "deepseek-chat").strip()
+    title = (payload.note_title or "").strip()
+
+    system_prompt = (
+        "你是中文文本校对助手。只做“错别字/错词/明显笔误”检测，不做大段改写。"
+        "输出必须是严格 JSON，不要输出 Markdown 代码块。"
+    )
+    user_prompt = (
+        "请检查下面文本中的错别字或明显笔误，返回 JSON 对象，格式如下：\n"
+        '{ "issues": ['
+        '{ "wrong": "原错误文本", "suggestion": "建议替换文本", "start": 12, "end": 14, "explanation": "简短原因" }'
+        "] }\n"
+        "要求：\n"
+        "1) start/end 是基于“正文”字符串的 0-based 半开区间 [start,end)。\n"
+        "2) 只返回有把握的错误，最多 20 条。\n"
+        "3) 若没有问题，返回 {\"issues\":[]}。\n"
+        "4) 不要输出除 JSON 之外的任何文字。\n\n"
+        f"标题：{title or '未命名'}\n"
+        f"正文：\n{content}"
+    )
+
+    try:
+        completion = await client.chat.completions.create(
+            model=model_name,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            stream=False,
+            temperature=0.1,
+        )
+    except Exception as error:
+        raise HTTPException(status_code=502, detail=f"校对请求失败：{error}")
+
+    raw_text = ""
+    if completion.choices and completion.choices[0].message:
+        raw_text = completion.choices[0].message.content or ""
+    parsed = try_parse_json_object(raw_text)
+    raw_issues = parsed.get("issues", []) if isinstance(parsed, dict) else []
+    if not isinstance(raw_issues, list):
+        raw_issues = []
+
+    issues: list[dict] = []
+    for item in raw_issues[:20]:
+        if not isinstance(item, dict):
+            continue
+        wrong = str(item.get("wrong", "")).strip()
+        suggestion = str(item.get("suggestion", "")).strip()
+        explanation = str(item.get("explanation", "")).strip()
+        start = item.get("start", -1)
+        end = item.get("end", -1)
+        if not wrong or not suggestion or wrong == suggestion:
+            continue
+        if not isinstance(start, int):
+            start = -1
+        if not isinstance(end, int):
+            end = -1
+        issues.append(
+            {
+                "wrong": wrong,
+                "suggestion": suggestion,
+                "start": start,
+                "end": end,
+                "explanation": explanation,
+            }
+        )
+
+    return {"issues": issues}
+
+
+@app.post("/api/agent/proofread/grammar")
+async def proofread_grammar(payload: GrammarProofreadRequest, _: User = Depends(get_current_user)):
+    content = (payload.note_content or "").strip()
+    if not content:
+        return {"issues": []}
+
+    client = build_openai_client()
+    model_name = os.getenv("LLM_MODEL", "deepseek-chat").strip()
+    title = (payload.note_title or "").strip()
+
+    system_prompt = (
+        "你是中文病句校对助手。专注识别语序不当、搭配不当、成分残缺、指代不清等病句。"
+        "输出必须是严格 JSON，不要输出 Markdown 代码块。"
+    )
+    user_prompt = (
+        "请检查下面文本中的病句，返回 JSON 对象，格式如下：\n"
+        '{ "issues": ['
+        '{ "original": "原句或问题片段", "suggestion": "建议改写", "start": 12, "end": 20, "explanation": "简短原因" }'
+        "] }\n"
+        "要求：\n"
+        "1) start/end 是基于“正文”字符串的 0-based 半开区间 [start,end)。\n"
+        "2) 仅返回你有把握的病句，最多 20 条。\n"
+        "3) 若没有问题，返回 {\"issues\":[]}。\n"
+        "4) 不要输出除 JSON 之外的任何文字。\n\n"
+        f"标题：{title or '未命名'}\n"
+        f"正文：\n{content}"
+    )
+
+    try:
+        completion = await client.chat.completions.create(
+            model=model_name,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            stream=False,
+            temperature=0.2,
+        )
+    except Exception as error:
+        raise HTTPException(status_code=502, detail=f"病句检测失败：{error}")
+
+    raw_text = ""
+    if completion.choices and completion.choices[0].message:
+        raw_text = completion.choices[0].message.content or ""
+    parsed = try_parse_json_object(raw_text)
+    raw_issues = parsed.get("issues", []) if isinstance(parsed, dict) else []
+    if not isinstance(raw_issues, list):
+        raw_issues = []
+
+    issues: list[dict] = []
+    for item in raw_issues[:20]:
+        if not isinstance(item, dict):
+            continue
+        original = str(item.get("original", "")).strip()
+        suggestion = str(item.get("suggestion", "")).strip()
+        explanation = str(item.get("explanation", "")).strip()
+        start = item.get("start", -1)
+        end = item.get("end", -1)
+        if not original or not suggestion or original == suggestion:
+            continue
+        if not isinstance(start, int):
+            start = -1
+        if not isinstance(end, int):
+            end = -1
+        issues.append(
+            {
+                "original": original,
+                "suggestion": suggestion,
+                "start": start,
+                "end": end,
+                "explanation": explanation,
+            }
+        )
+
+    return {"issues": issues}
+
+
+@app.post("/api/agent/augment-note")
+async def augment_note(payload: NoteAugmentRequest, _: User = Depends(get_current_user)):
+    content = (payload.note_content or "").strip()
+    if not content:
+        raise HTTPException(status_code=400, detail="正文为空，请先输入笔记内容")
+
+    client = build_openai_client()
+    model_name = os.getenv("LLM_MODEL", "deepseek-chat").strip()
+
+    assistant_mode = (payload.assistant_mode or "assist").strip().lower()
+    scene_mode = (payload.scene_mode or "study").strip().lower()
+    user_prompt = (payload.user_prompt or "").strip()
+    note_title = (payload.note_title or "").strip()
+
+    if assistant_mode == "assist":
+        assistant_hint = "当前是智能伴写模式：请输出可直接放入笔记的补充内容。"
+    else:
+        assistant_hint = "当前是对话模式：请仍输出可直接放入笔记的补充内容，但更偏解释型。"
+
+    if scene_mode == "diary":
+        scene_hint = (
+            "当前是日记模式：语气温和，有同理心，先认可用户感受，再给出简短可执行建议。"
+        )
+    else:
+        scene_hint = (
+            "当前是学习模式：给出结构化知识点、简短总结、必要时用要点列表。"
+        )
+
+    prompt_hint = (
+        f"用户提示词：{user_prompt}"
+        if user_prompt
+        else "用户未提供额外提示词，请基于正文自动给出最有价值的补充。"
+    )
+
+    system_prompt = (
+        "你是笔记软件中的智能伴写助手。你的输出会被直接追加到用户正文下方的 AI 补充区。"
+        "要求：仅输出 Markdown 正文，不要输出代码块围栏，不要包含“以下是”之类客套开场。"
+        "控制在 120-260 字，内容具体，不空泛。"
+    )
+    user_message = (
+        f"{assistant_hint}\n"
+        f"{scene_hint}\n"
+        f"{prompt_hint}\n\n"
+        f"笔记标题：{note_title or '未命名笔记'}\n"
+        f"笔记正文：\n{content}"
+    )
+
+    try:
+        completion = await client.chat.completions.create(
+            model=model_name,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_message},
+            ],
+            stream=False,
+            temperature=0.7,
+        )
+    except Exception as error:
+        raise HTTPException(status_code=502, detail=f"生成补充失败：{error}")
+
+    text = ""
+    if completion.choices and completion.choices[0].message:
+        text = (completion.choices[0].message.content or "").strip()
+    if not text:
+        raise HTTPException(status_code=502, detail="生成补充失败：模型返回为空")
+
+    return {"supplement_markdown": text}
 

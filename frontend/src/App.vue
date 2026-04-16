@@ -1,5 +1,5 @@
 <script setup>
-import { nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { marked } from 'marked'
 import DOMPurify from 'dompurify'
 
@@ -15,6 +15,9 @@ const authError = ref('')
 const healthText = ref('检测中...')
 const dbText = ref('未检测')
 const notes = ref([])
+const outgoingLinks = ref([])
+const incomingLinks = ref([])
+const editorTextareaRef = ref(null)
 const activeNoteId = ref(null)
 const titleInput = ref('')
 const contentInput = ref('')
@@ -27,6 +30,15 @@ const loadingSessions = ref(false)
 const chatInput = ref('')
 const chatStatus = ref('待发送')
 const isStreaming = ref(false)
+const assistantMode = ref('dialogue')
+const sceneMode = ref('study')
+const proofreadExpanded = ref(false)
+const proofreadStatus = ref('未检测')
+const proofreading = ref(false)
+const typoIssues = ref([])
+const grammarIssues = ref([])
+const augmentingNote = ref(false)
+const pendingSupplement = ref(null)
 const chatListRef = ref(null)
 const autoScrollEnabled = ref(true)
 const chatMessages = ref(defaultChatMessages())
@@ -44,9 +56,23 @@ marked.setOptions({
   breaks: true,
 })
 
-function renderMarkdown(raw) {
+function toWikiMarkdown(source) {
+  return source.replace(/\[\[([^\[\]\n]+?)\]\]/g, (_, rawTitle) => {
+    const title = String(rawTitle || '').trim()
+    if (!title) {
+      return _
+    }
+    return `[${title}](note://${encodeURIComponent(title)})`
+  })
+}
+
+function renderMarkdown(raw, enableWikiLinks = false) {
   const source = String(raw || '')
-  const unsafeHtml = marked.parse(source)
+  const markdown = enableWikiLinks ? toWikiMarkdown(source) : source
+  let unsafeHtml = marked.parse(markdown)
+  if (enableWikiLinks) {
+    unsafeHtml = unsafeHtml.replace(/href="note:\/\/([^"]+)"/g, 'href="#" data-note-link="$1"')
+  }
   return DOMPurify.sanitize(unsafeHtml)
 }
 
@@ -57,6 +83,39 @@ function defaultChatMessages() {
       content: '你好，我是右侧 AI 助手。现在已切到真实流式模式，发送后会逐字显示回复。',
     },
   ]
+}
+
+const AI_SUPPLEMENT_START = '<!-- AI_SUPPLEMENT_START -->'
+const AI_SUPPLEMENT_END = '<!-- AI_SUPPLEMENT_END -->'
+
+function stripExistingAiSupplement(source) {
+  const text = String(source || '')
+  const pattern = new RegExp(`${AI_SUPPLEMENT_START}[\\s\\S]*?${AI_SUPPLEMENT_END}`, 'g')
+  return text.replace(pattern, '').trimEnd()
+}
+
+function buildAiSupplementBlock(markdown, sceneModeValue) {
+  const sceneLabel = sceneModeValue === 'diary' ? '日记模式' : '学习模式'
+  return [
+    '---',
+    '',
+    AI_SUPPLEMENT_START,
+    '### 智能伴写小助手为您补充：',
+    `> 场景：${sceneLabel}`,
+    '',
+    String(markdown || '').trim(),
+    AI_SUPPLEMENT_END,
+  ].join('\n')
+}
+
+function clearTypoIssues() {
+  typoIssues.value = []
+  grammarIssues.value = []
+  proofreadStatus.value = '未检测'
+}
+
+function clearPendingSupplement() {
+  pendingSupplement.value = null
 }
 
 function authHeaders(extraHeaders = {}) {
@@ -163,6 +222,8 @@ function logout() {
   chatSessions.value = []
   activeSessionId.value = null
   chatMessages.value = defaultChatMessages()
+  clearPendingSupplement()
+  clearTypoIssues()
   localStorage.removeItem('pkm_token')
   authStatus.value = '已退出登录'
   authError.value = ''
@@ -249,6 +310,11 @@ async function openNote(noteId) {
     titleInput.value = note.title
     contentInput.value = note.content_md
     saveText.value = '已加载'
+    clearPendingSupplement()
+    clearTypoIssues()
+    await nextTick()
+    autoResizeEditorTextarea()
+    await loadNoteLinks(note.note_id)
     await loadChatSessions(note.note_id)
   } catch (error) {
     saveText.value = `加载失败：${error.message}`
@@ -271,8 +337,12 @@ async function createNote() {
       throw new Error(`HTTP ${res.status}`)
     }
     const note = await res.json()
+    clearPendingSupplement()
+    clearTypoIssues()
     await loadNotes()
     await openNote(note.note_id)
+    await nextTick()
+    autoResizeEditorTextarea()
   } catch (error) {
     saveText.value = `新建失败：${error.message}`
   }
@@ -300,6 +370,7 @@ async function saveCurrentNote() {
       throw new Error(`HTTP ${res.status}`)
     }
     saveText.value = '保存成功'
+    await loadNoteLinks(activeNoteId.value)
     await loadNotes()
   } catch (error) {
     saveText.value = `保存失败：${error.message}`
@@ -322,13 +393,37 @@ async function deleteCurrentNote() {
     activeNoteId.value = null
     titleInput.value = ''
     contentInput.value = ''
+    outgoingLinks.value = []
+    incomingLinks.value = []
     chatSessions.value = []
     activeSessionId.value = null
     chatMessages.value = defaultChatMessages()
+    clearPendingSupplement()
+    clearTypoIssues()
     saveText.value = '删除成功'
     await loadNotes()
   } catch (error) {
     saveText.value = `删除失败：${error.message}`
+  }
+}
+
+async function loadNoteLinks(noteId) {
+  if (!noteId) {
+    outgoingLinks.value = []
+    incomingLinks.value = []
+    return
+  }
+  try {
+    const res = await apiFetch(`/api/notes/${noteId}/links`)
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`)
+    }
+    const data = await res.json()
+    outgoingLinks.value = Array.isArray(data.outgoing) ? data.outgoing : []
+    incomingLinks.value = Array.isArray(data.incoming) ? data.incoming : []
+  } catch (error) {
+    outgoingLinks.value = []
+    incomingLinks.value = []
   }
 }
 
@@ -543,76 +638,15 @@ async function sendMessage() {
   }
   chatMessages.value.push(assistantMsg)
   isStreaming.value = true
-  chatStatus.value = 'AI 回复中...'
+  chatStatus.value = assistantMode.value === 'assist' ? '智能伴写处理中...' : 'AI 回复中...'
   chatInput.value = ''
   await scrollChatToBottom()
 
-  // 这里只把“当前笔记全文 + 聊天消息”发给后端，满足你文档里的上下文约束。
-  const noteContext = `标题：${titleInput.value || '未命名笔记'}\n\n正文：\n${contentInput.value || ''}`
-  const payload = {
-    current_note_content: noteContext,
-    messages: chatMessages.value.map((msg) => ({
-      role: msg.role,
-      content: msg.content,
-    })),
-  }
-
   try {
-    const response = await apiFetch('/api/agent/chat', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(payload),
-    })
-
-    if (!response.ok || !response.body) {
-      throw new Error(`HTTP ${response.status}`)
-    }
-
-    const reader = response.body.getReader()
-    const decoder = new TextDecoder('utf-8')
-    let buffer = ''
-    let doneReceived = false
-
-    while (true) {
-      const { value, done } = await reader.read()
-      if (done) {
-        break
-      }
-
-      buffer += decoder.decode(value, { stream: true })
-      const events = buffer.split('\n\n')
-      buffer = events.pop() ?? ''
-
-      for (const eventChunk of events) {
-        const lines = eventChunk.split('\n')
-        for (const line of lines) {
-          if (!line.startsWith('data: ')) {
-            continue
-          }
-          const raw = line.slice(6)
-          const data = JSON.parse(raw)
-
-          if (data.type === 'token') {
-            assistantMsg.content += data.content
-            chatMessages.value = [...chatMessages.value]
-            await scrollChatToBottom()
-          } else if (data.type === 'done') {
-            doneReceived = true
-            chatStatus.value = '回复完成'
-          } else if (data.type === 'error') {
-            assistantMsg.content += `\n[错误] ${formatAiError(data.content)}`
-            chatMessages.value = [...chatMessages.value]
-            chatStatus.value = '回复失败'
-            await scrollChatToBottom()
-          }
-        }
-      }
-    }
-
-    if (!doneReceived && chatStatus.value !== '回复失败') {
-      chatStatus.value = '连接结束（未收到 done）'
+    if (assistantMode.value === 'assist') {
+      await runAssistModeMessage(text, assistantMsg)
+    } else {
+      await runDialogueModeMessage(assistantMsg)
     }
   } catch (error) {
     assistantMsg.content += `\n[网络异常] ${formatAiError(error.message)}`
@@ -623,6 +657,415 @@ async function sendMessage() {
     isStreaming.value = false
     await persistSessionMessages()
     await maybeAutoTitleSession()
+  }
+}
+
+async function runDialogueModeMessage(assistantMsg) {
+  const noteContext = `标题：${titleInput.value || '未命名笔记'}\n\n正文：\n${contentInput.value || ''}`
+  const payload = {
+    current_note_content: noteContext,
+    assistant_mode: assistantMode.value,
+    scene_mode: sceneMode.value,
+    messages: chatMessages.value.map((msg) => ({
+      role: msg.role,
+      content: msg.content,
+    })),
+  }
+  const response = await apiFetch('/api/agent/chat', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(payload),
+  })
+
+  if (!response.ok || !response.body) {
+    throw new Error(`HTTP ${response.status}`)
+  }
+
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder('utf-8')
+  let buffer = ''
+  let doneReceived = false
+
+  while (true) {
+    const { value, done } = await reader.read()
+    if (done) {
+      break
+    }
+
+    buffer += decoder.decode(value, { stream: true })
+    const events = buffer.split('\n\n')
+    buffer = events.pop() ?? ''
+
+    for (const eventChunk of events) {
+      const lines = eventChunk.split('\n')
+      for (const line of lines) {
+        if (!line.startsWith('data: ')) {
+          continue
+        }
+        const raw = line.slice(6)
+        const data = JSON.parse(raw)
+
+        if (data.type === 'token') {
+          assistantMsg.content += data.content
+          chatMessages.value = [...chatMessages.value]
+          await scrollChatToBottom()
+        } else if (data.type === 'done') {
+          doneReceived = true
+          chatStatus.value = '回复完成'
+        } else if (data.type === 'error') {
+          assistantMsg.content += `\n[错误] ${formatAiError(data.content)}`
+          chatMessages.value = [...chatMessages.value]
+          chatStatus.value = '回复失败'
+          await scrollChatToBottom()
+        }
+      }
+    }
+  }
+
+  if (!doneReceived && chatStatus.value !== '回复失败') {
+    chatStatus.value = '连接结束（未收到 done）'
+  }
+}
+
+async function runAssistModeMessage(userPrompt, assistantMsg) {
+  if (!activeNoteId.value) {
+    assistantMsg.content = '请先选择一篇笔记，再使用智能伴写。'
+    chatStatus.value = '未执行'
+    return
+  }
+  if (!String(contentInput.value || '').trim()) {
+    assistantMsg.content = '当前正文为空，请先写一点内容，再让我补充。'
+    chatStatus.value = '未执行'
+    return
+  }
+
+  augmentingNote.value = true
+  try {
+    const cleanNoteContent = stripExistingAiSupplement(contentInput.value)
+    const res = await apiFetch('/api/agent/augment-note', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        note_title: titleInput.value || '',
+        note_content: cleanNoteContent,
+        user_prompt: userPrompt,
+        assistant_mode: assistantMode.value,
+        scene_mode: sceneMode.value,
+      }),
+    })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) {
+      throw new Error(data.detail || `HTTP ${res.status}`)
+    }
+    const supplement = String(data.supplement_markdown || '').trim()
+    if (!supplement) {
+      throw new Error('模型返回为空')
+    }
+
+    const block = buildAiSupplementBlock(supplement, sceneMode.value)
+    const merged = `${cleanNoteContent}\n\n${block}`.trim()
+    contentInput.value = merged
+    pendingSupplement.value = {
+      previousContent: cleanNoteContent,
+    }
+    saveText.value = '已生成 AI 补充（待确认，未保存）'
+    assistantMsg.content = '我已根据你的要求生成补充内容，你可以在正文末尾查看。请在下方选择“保留”或“不保留”。'
+    chatStatus.value = '待确认是否保留'
+    await nextTick()
+    autoResizeEditorTextarea()
+  } finally {
+    augmentingNote.value = false
+  }
+}
+
+function confirmKeepSupplement() {
+  if (!pendingSupplement.value) {
+    return
+  }
+  pendingSupplement.value = null
+  chatStatus.value = '已保留 AI 补充（记得手动保存）'
+}
+
+async function discardSupplement() {
+  if (!pendingSupplement.value) {
+    return
+  }
+  contentInput.value = pendingSupplement.value.previousContent || ''
+  pendingSupplement.value = null
+  saveText.value = '已撤销 AI 补充（未保存）'
+  chatStatus.value = '已撤销本次补充'
+  await nextTick()
+  autoResizeEditorTextarea()
+}
+
+function resolveIssueStart(issue) {
+  if (!issue || !issue.wrong) {
+    return -1
+  }
+  const text = contentInput.value || ''
+  const rawStart = Number.isInteger(issue.start) ? issue.start : -1
+  const rawEnd = Number.isInteger(issue.end) ? issue.end : -1
+  if (rawStart >= 0 && rawEnd > rawStart && text.slice(rawStart, rawEnd) === issue.wrong) {
+    return rawStart
+  }
+  return text.indexOf(issue.wrong)
+}
+
+function resolveGrammarIssueStart(issue) {
+  if (!issue || !issue.original) {
+    return -1
+  }
+  const text = contentInput.value || ''
+  const rawStart = Number.isInteger(issue.start) ? issue.start : -1
+  const rawEnd = Number.isInteger(issue.end) ? issue.end : -1
+  if (rawStart >= 0 && rawEnd > rawStart && text.slice(rawStart, rawEnd) === issue.original) {
+    return rawStart
+  }
+  return text.indexOf(issue.original)
+}
+
+function centerSelectionInTextarea(el, start, end) {
+  el.focus()
+  el.setSelectionRange(start, end)
+
+  const style = window.getComputedStyle(el)
+  const lineHeight = Number.parseFloat(style.lineHeight) || 20
+  const textBefore = (el.value || '').slice(0, start)
+  const logicalLineIndex = textBefore.split('\n').length - 1
+  const targetTop = logicalLineIndex * lineHeight - el.clientHeight / 2 + lineHeight / 2
+  const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight)
+  el.scrollTop = clamp(targetTop, 0, maxScroll)
+}
+
+async function locateTypoIssue(issue) {
+  const start = resolveIssueStart(issue)
+  if (start < 0) {
+    proofreadStatus.value = `定位失败：未找到「${issue.wrong}」`
+    return
+  }
+  if (editorViewMode.value === 'preview') {
+    editorViewMode.value = 'split'
+  }
+  await nextTick()
+  const el = editorTextareaRef.value
+  if (!el) {
+    proofreadStatus.value = '定位失败：当前不是编辑模式'
+    return
+  }
+  const end = start + String(issue.wrong || '').length
+  centerSelectionInTextarea(el, start, end)
+  proofreadStatus.value = `已定位「${issue.wrong}」`
+}
+
+function removeTypoIssue(issueId) {
+  typoIssues.value = typoIssues.value.filter((item) => item.id !== issueId)
+  if (typoIssues.value.length === 0) {
+    proofreadStatus.value = '当前列表已处理完'
+  }
+}
+
+function ignoreTypoIssue(issue) {
+  removeTypoIssue(issue.id)
+}
+
+function removeGrammarIssue(issueId) {
+  grammarIssues.value = grammarIssues.value.filter((item) => item.id !== issueId)
+  if (grammarIssues.value.length === 0) {
+    proofreadStatus.value = '当前病句列表已处理完'
+  }
+}
+
+function ignoreGrammarIssue(issue) {
+  removeGrammarIssue(issue.id)
+}
+
+async function applyTypoIssue(issue) {
+  const start = resolveIssueStart(issue)
+  const wrong = String(issue.wrong || '')
+  const suggestion = String(issue.suggestion || '')
+  if (start < 0 || !wrong || !suggestion) {
+    removeTypoIssue(issue.id)
+    proofreadStatus.value = `应用失败：未找到「${wrong || '目标文本'}」`
+    return
+  }
+  if (editorViewMode.value === 'preview') {
+    editorViewMode.value = 'split'
+  }
+  await nextTick()
+  const el = editorTextareaRef.value
+  const end = start + wrong.length
+  if (el) {
+    // 使用原生编辑 API 替换，尽量保留浏览器撤销栈（Ctrl+Z）。
+    centerSelectionInTextarea(el, start, end)
+    el.setRangeText(suggestion, start, end, 'select')
+    el.dispatchEvent(new Event('input', { bubbles: true }))
+    centerSelectionInTextarea(el, start, start + suggestion.length)
+  } else {
+    contentInput.value = `${contentInput.value.slice(0, start)}${suggestion}${contentInput.value.slice(end)}`
+  }
+  saveText.value = '已应用校对修改（未保存）'
+  removeTypoIssue(issue.id)
+  await nextTick()
+  autoResizeEditorTextarea()
+}
+
+async function locateGrammarIssue(issue) {
+  const start = resolveGrammarIssueStart(issue)
+  if (start < 0) {
+    proofreadStatus.value = `定位失败：未找到「${issue.original}」`
+    return
+  }
+  if (editorViewMode.value === 'preview') {
+    editorViewMode.value = 'split'
+  }
+  await nextTick()
+  const el = editorTextareaRef.value
+  if (!el) {
+    proofreadStatus.value = '定位失败：当前不是编辑模式'
+    return
+  }
+  const end = start + String(issue.original || '').length
+  centerSelectionInTextarea(el, start, end)
+  proofreadStatus.value = '已定位病句片段'
+}
+
+async function applyGrammarIssue(issue) {
+  const start = resolveGrammarIssueStart(issue)
+  const original = String(issue.original || '')
+  const suggestion = String(issue.suggestion || '')
+  if (start < 0 || !original || !suggestion) {
+    removeGrammarIssue(issue.id)
+    proofreadStatus.value = `应用失败：未找到「${original || '目标文本'}」`
+    return
+  }
+  if (editorViewMode.value === 'preview') {
+    editorViewMode.value = 'split'
+  }
+  await nextTick()
+  const el = editorTextareaRef.value
+  const end = start + original.length
+  if (el) {
+    centerSelectionInTextarea(el, start, end)
+    el.setRangeText(suggestion, start, end, 'select')
+    el.dispatchEvent(new Event('input', { bubbles: true }))
+    centerSelectionInTextarea(el, start, start + suggestion.length)
+  } else {
+    contentInput.value = `${contentInput.value.slice(0, start)}${suggestion}${contentInput.value.slice(end)}`
+  }
+  saveText.value = '已应用病句修改（未保存）'
+  removeGrammarIssue(issue.id)
+  await nextTick()
+  autoResizeEditorTextarea()
+}
+
+async function runTypoProofread() {
+  if (!activeNoteId.value) {
+    proofreadStatus.value = '请先选择一篇笔记'
+    return
+  }
+  if (!String(contentInput.value || '').trim()) {
+    proofreadStatus.value = '当前笔记内容为空'
+    typoIssues.value = []
+    return
+  }
+  proofreading.value = true
+  proofreadStatus.value = '校对中...'
+  try {
+    const res = await apiFetch('/api/agent/proofread/typos', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        note_title: titleInput.value || '',
+        note_content: contentInput.value || '',
+      }),
+    })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) {
+      throw new Error(data.detail || `HTTP ${res.status}`)
+    }
+    const raw = Array.isArray(data.issues) ? data.issues : []
+    typoIssues.value = raw
+      .map((item, idx) => ({
+        id: `typo-${Date.now()}-${idx}`,
+        wrong: String(item.wrong || '').trim(),
+        suggestion: String(item.suggestion || '').trim(),
+        explanation: String(item.explanation || '').trim(),
+        start: Number.isInteger(item.start) ? item.start : -1,
+        end: Number.isInteger(item.end) ? item.end : -1,
+      }))
+      .filter((item) => item.wrong && item.suggestion && item.wrong !== item.suggestion)
+
+    proofreadStatus.value = typoIssues.value.length
+      ? `发现 ${typoIssues.value.length} 处可疑错别字`
+      : '未发现明显错别字'
+  } catch (error) {
+    typoIssues.value = []
+    proofreadStatus.value = `校对失败：${error.message}`
+  } finally {
+    proofreading.value = false
+  }
+}
+
+async function runGrammarProofread() {
+  if (!activeNoteId.value) {
+    proofreadStatus.value = '请先选择一篇笔记'
+    return
+  }
+  if (!String(contentInput.value || '').trim()) {
+    proofreadStatus.value = '当前笔记内容为空'
+    grammarIssues.value = []
+    return
+  }
+  proofreading.value = true
+  proofreadStatus.value = '病句检测中...'
+  try {
+    const res = await apiFetch('/api/agent/proofread/grammar', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        note_title: titleInput.value || '',
+        note_content: contentInput.value || '',
+      }),
+    })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) {
+      throw new Error(data.detail || `HTTP ${res.status}`)
+    }
+    const raw = Array.isArray(data.issues) ? data.issues : []
+    grammarIssues.value = raw
+      .map((item, idx) => ({
+        id: `grammar-${Date.now()}-${idx}`,
+        original: String(item.original || '').trim(),
+        suggestion: String(item.suggestion || '').trim(),
+        explanation: String(item.explanation || '').trim(),
+        start: Number.isInteger(item.start) ? item.start : -1,
+        end: Number.isInteger(item.end) ? item.end : -1,
+      }))
+      .filter((item) => item.original && item.suggestion && item.original !== item.suggestion)
+
+    proofreadStatus.value = grammarIssues.value.length
+      ? `发现 ${grammarIssues.value.length} 处可疑病句`
+      : '未发现明显病句'
+  } catch (error) {
+    grammarIssues.value = []
+    proofreadStatus.value = `病句检测失败：${error.message}`
+  } finally {
+    proofreading.value = false
+  }
+}
+
+function handleChatInputKeydown(event) {
+  if (event.key === 'Enter' && !event.shiftKey) {
+    event.preventDefault()
+    sendMessage()
   }
 }
 
@@ -719,6 +1162,49 @@ function resetPaneWidth(side) {
   }
 }
 
+async function handleEditorPreviewClick(event) {
+  const target = event.target instanceof Element ? event.target : null
+  if (!target) {
+    return
+  }
+  const linkEl = target.closest('a[data-note-link]')
+  if (!linkEl) {
+    return
+  }
+  event.preventDefault()
+  const encodedTitle = linkEl.getAttribute('data-note-link') || ''
+  const decodedTitle = decodeURIComponent(encodedTitle).trim()
+  const targetNote = notes.value.find((item) => String(item.title || '').trim() === decodedTitle)
+  if (!targetNote) {
+    saveText.value = `未找到标题为「${decodedTitle}」的笔记`
+    return
+  }
+  await openNote(targetNote.note_id)
+}
+
+function autoResizeEditorTextarea() {
+  const el = editorTextareaRef.value
+  if (!el) {
+    return
+  }
+  el.style.height = 'auto'
+  const nextHeight = Math.max(260, el.scrollHeight)
+  el.style.height = `${nextHeight}px`
+}
+
+watch(contentInput, async () => {
+  await nextTick()
+  autoResizeEditorTextarea()
+})
+
+watch(editorViewMode, async (mode) => {
+  if (mode === 'preview') {
+    return
+  }
+  await nextTick()
+  autoResizeEditorTextarea()
+})
+
 onMounted(() => {
   checkHealth()
   checkDb()
@@ -728,6 +1214,7 @@ onMounted(() => {
   } else {
     authStatus.value = '请先登录'
   }
+  nextTick(() => autoResizeEditorTextarea())
 })
 
 onBeforeUnmount(() => {
@@ -736,8 +1223,10 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="relative h-full w-full bg-zinc-950 text-zinc-100">
-    <div class="flex items-center justify-between border-b border-zinc-800 px-4 py-2 text-xs">
+  <div class="relative flex h-full w-full flex-col bg-zinc-950 text-zinc-100">
+    <div
+      class="sticky top-0 z-20 flex shrink-0 items-center justify-between border-b border-zinc-800 bg-zinc-950 px-4 py-2 text-xs"
+    >
       <div class="text-zinc-400">{{ authStatus || '未登录' }}</div>
       <div class="flex items-center gap-2">
         <span v-if="authUser" class="rounded bg-zinc-800 px-2 py-1">用户：{{ authUser.username }}</span>
@@ -758,8 +1247,8 @@ onBeforeUnmount(() => {
         </button>
       </div>
     </div>
-    <div class="flex h-full min-w-0">
-      <aside class="shrink-0 overflow-hidden border-r border-zinc-800 p-4" :style="{ width: `${leftPaneWidth}px` }">
+    <div class="flex min-h-0 flex-1 min-w-0 overflow-hidden">
+      <aside class="shrink-0 overflow-y-auto border-r border-zinc-800 p-4" :style="{ width: `${leftPaneWidth}px` }">
         <div class="mb-4 flex items-center justify-between">
           <h2 class="text-lg font-semibold">文件目录</h2>
           <button class="rounded bg-emerald-600 px-2 py-1 text-xs" @click="createNote">
@@ -794,7 +1283,7 @@ onBeforeUnmount(() => {
         @dblclick="resetPaneWidth('left')"
       ></div>
 
-      <main class="min-w-0 flex-1 border-r border-zinc-800 p-4">
+      <main class="min-w-0 flex-1 overflow-y-auto border-r border-zinc-800 p-4">
         <div class="mb-3 flex items-center gap-2">
           <h2 class="text-lg font-semibold">编辑器（Layer 2）</h2>
           <span class="text-xs text-zinc-400">{{ saveText }}</span>
@@ -834,15 +1323,45 @@ onBeforeUnmount(() => {
         <div class="flex h-[72%] min-h-0 flex-col gap-2">
           <textarea
             v-if="editorViewMode !== 'preview'"
+            ref="editorTextareaRef"
             v-model="contentInput"
-            class="min-h-[150px] flex-1 resize-none rounded border border-zinc-700 bg-zinc-900 p-3 text-sm outline-none"
+            class="min-h-[150px] w-full resize-none rounded border border-zinc-700 bg-zinc-900 p-3 text-sm outline-none"
             placeholder="这里先用文本框模拟编辑器，下一层再接 Vditor。"
+            @input="autoResizeEditorTextarea"
           />
           <div
             v-if="editorViewMode !== 'edit'"
             class="markdown-content min-h-[150px] flex-1 overflow-y-auto rounded border border-zinc-700 bg-zinc-900 p-3 text-sm"
-            v-html="renderMarkdown(contentInput)"
+            v-html="renderMarkdown(contentInput, true)"
+            @click="handleEditorPreviewClick"
           ></div>
+        </div>
+        <div class="mt-3 rounded border border-zinc-800 bg-zinc-950 p-2 text-xs">
+          <div class="mb-2 text-zinc-400">双向链接（[[标题]]）</div>
+          <div class="mb-2">
+            <span class="mr-2 text-zinc-500">我链接到：</span>
+            <button
+              v-for="item in outgoingLinks"
+              :key="`out-${item.note_id}`"
+              class="mr-1 mb-1 rounded bg-zinc-800 px-2 py-1 text-zinc-100 hover:bg-zinc-700"
+              @click="openNote(item.note_id)"
+            >
+              {{ item.title }}
+            </button>
+            <span v-if="outgoingLinks.length === 0" class="text-zinc-600">暂无</span>
+          </div>
+          <div>
+            <span class="mr-2 text-zinc-500">谁链接我：</span>
+            <button
+              v-for="item in incomingLinks"
+              :key="`in-${item.note_id}`"
+              class="mr-1 mb-1 rounded bg-indigo-900/60 px-2 py-1 text-indigo-100 hover:bg-indigo-800"
+              @click="openNote(item.note_id)"
+            >
+              {{ item.title }}
+            </button>
+            <span v-if="incomingLinks.length === 0" class="text-zinc-600">暂无</span>
+          </div>
         </div>
         <div class="mt-3 flex gap-2">
           <button class="rounded bg-indigo-500 px-4 py-2 text-sm font-medium" @click="saveCurrentNote">
@@ -860,7 +1379,7 @@ onBeforeUnmount(() => {
         @dblclick="resetPaneWidth('right')"
       ></div>
 
-      <section class="min-w-0 shrink-0 p-4" :style="{ width: `${rightPaneWidth}px` }">
+      <section class="min-w-0 shrink-0 overflow-y-auto p-4" :style="{ width: `${rightPaneWidth}px` }">
         <div class="mb-4 flex items-center justify-between">
           <h2 class="text-lg font-semibold">AI 侧边栏（流式已接入）</h2>
           <span class="text-xs text-zinc-400">{{ chatStatus }}</span>
@@ -927,6 +1446,129 @@ onBeforeUnmount(() => {
           </div>
 
           <div class="mb-2 text-xs text-zinc-400">聊天区域（真实流式回复）</div>
+          <div class="mb-2 rounded border border-zinc-800 bg-zinc-900 p-2 text-xs">
+            <button
+              class="mb-2 rounded bg-zinc-800 px-2 py-1 text-zinc-100 hover:bg-zinc-700"
+              @click="proofreadExpanded = !proofreadExpanded"
+            >
+              {{ proofreadExpanded ? '收起内容校对' : '内容校对' }}
+            </button>
+            <div v-if="proofreadExpanded" class="space-y-2">
+              <div class="flex items-center gap-2">
+                <button
+                  class="rounded bg-violet-600 px-2 py-1 text-white disabled:cursor-not-allowed disabled:bg-zinc-700"
+                  :disabled="proofreading || augmentingNote"
+                  @click="runTypoProofread"
+                >
+                  {{ proofreading ? '校对中...' : '错别字校对' }}
+                </button>
+                <button
+                  class="rounded bg-zinc-700 px-2 py-1 text-zinc-300"
+                  :disabled="proofreading || augmentingNote"
+                  @click="runGrammarProofread"
+                >
+                  {{ proofreading ? '检测中...' : '病句检测' }}
+                </button>
+              </div>
+              <div class="text-[11px] text-zinc-400">{{ proofreadStatus }}</div>
+              <div v-if="typoIssues.length > 0" class="max-h-44 space-y-2 overflow-y-auto rounded border border-zinc-800 bg-zinc-950 p-2">
+                <div
+                  v-for="issue in typoIssues"
+                  :key="issue.id"
+                  class="rounded border border-zinc-800 bg-zinc-900 p-2"
+                >
+                  <div class="mb-1 text-zinc-200">
+                    <span class="text-zinc-400">疑似：</span>
+                    <span class="text-rose-300">{{ issue.wrong }}</span>
+                    <span class="mx-1 text-zinc-500">→</span>
+                    <span class="text-emerald-300">{{ issue.suggestion }}</span>
+                  </div>
+                  <div v-if="issue.explanation" class="mb-2 text-[11px] text-zinc-500">{{ issue.explanation }}</div>
+                  <div class="flex gap-2">
+                    <button class="rounded bg-zinc-700 px-2 py-1 text-[11px] text-white" @click="locateTypoIssue(issue)">定位</button>
+                    <button class="rounded bg-zinc-600 px-2 py-1 text-[11px] text-white" @click="ignoreTypoIssue(issue)">忽略</button>
+                    <button class="rounded bg-emerald-700 px-2 py-1 text-[11px] text-white" @click="applyTypoIssue(issue)">修改</button>
+                  </div>
+                </div>
+              </div>
+              <div
+                v-if="grammarIssues.length > 0"
+                class="max-h-44 space-y-2 overflow-y-auto rounded border border-zinc-800 bg-zinc-950 p-2"
+              >
+                <div
+                  v-for="issue in grammarIssues"
+                  :key="issue.id"
+                  class="rounded border border-zinc-800 bg-zinc-900 p-2"
+                >
+                  <div class="mb-1 text-zinc-200">
+                    <span class="text-zinc-400">病句：</span>
+                    <span class="text-rose-300">{{ issue.original }}</span>
+                  </div>
+                  <div class="mb-1 text-zinc-200">
+                    <span class="text-zinc-400">建议：</span>
+                    <span class="text-emerald-300">{{ issue.suggestion }}</span>
+                  </div>
+                  <div v-if="issue.explanation" class="mb-2 text-[11px] text-zinc-500">{{ issue.explanation }}</div>
+                  <div class="flex gap-2">
+                    <button class="rounded bg-zinc-700 px-2 py-1 text-[11px] text-white" @click="locateGrammarIssue(issue)">
+                      定位
+                    </button>
+                    <button class="rounded bg-zinc-600 px-2 py-1 text-[11px] text-white" @click="ignoreGrammarIssue(issue)">
+                      忽略
+                    </button>
+                    <button class="rounded bg-emerald-700 px-2 py-1 text-[11px] text-white" @click="applyGrammarIssue(issue)">
+                      修改
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="mb-2 rounded border border-zinc-800 bg-zinc-900 p-2 text-xs">
+            <div class="mb-2 text-zinc-400">状态机（两按钮四状态）</div>
+            <div class="mb-2 flex items-center gap-2">
+              <span class="text-zinc-500">功能模式：</span>
+              <button
+                class="rounded px-2 py-1"
+                :class="assistantMode === 'dialogue' ? 'bg-indigo-600 text-white' : 'bg-zinc-800 text-zinc-300'"
+                @click="assistantMode = 'dialogue'"
+              >
+                对话模式
+              </button>
+              <div class="relative inline-flex items-center">
+                <button
+                  class="rounded px-2 py-1"
+                  :class="assistantMode === 'assist' ? 'bg-indigo-600 text-white' : 'bg-zinc-800 text-zinc-300'"
+                  @click="assistantMode = 'assist'"
+                >
+                  智能伴写
+                </button>
+                <span
+                  class="absolute -right-2 -top-2 flex h-4 w-4 items-center justify-center rounded-full bg-zinc-700 text-[10px] text-zinc-200"
+                  title="在智能伴写模式下，你可以在输入框里直接描述需求（如总结、提炼疑问），AI 会把生成内容补充到正文后面，并由你确认保留。"
+                >
+                  ?
+                </span>
+              </div>
+            </div>
+            <div class="mb-1 flex items-center gap-2">
+              <span class="text-zinc-500">场景模式：</span>
+              <button
+                class="rounded px-2 py-1"
+                :class="sceneMode === 'study' ? 'bg-emerald-600 text-white' : 'bg-zinc-800 text-zinc-300'"
+                @click="sceneMode = 'study'"
+              >
+                学习模式
+              </button>
+              <button
+                class="rounded px-2 py-1"
+                :class="sceneMode === 'diary' ? 'bg-emerald-600 text-white' : 'bg-zinc-800 text-zinc-300'"
+                @click="sceneMode = 'diary'"
+              >
+                日记模式
+              </button>
+            </div>
+          </div>
           <div
             ref="chatListRef"
             class="mb-3 h-64 max-h-[50vh] space-y-2 overflow-y-auto rounded border border-zinc-800 bg-zinc-900 p-2"
@@ -939,18 +1581,29 @@ onBeforeUnmount(() => {
               :class="msg.role === 'user' ? 'bg-indigo-600 text-white' : 'bg-zinc-800 text-zinc-100'"
             >
               <span class="mr-1 font-semibold">{{ msg.role === 'user' ? '你' : 'AI' }}:</span>
-              <div class="markdown-content chat-markdown mt-1" v-html="renderMarkdown(msg.content)"></div>
+              <div class="markdown-content chat-markdown mt-1" v-html="renderMarkdown(msg.content, false)"></div>
             </div>
           </div>
           <textarea
             v-model="chatInput"
             class="mb-2 h-20 w-full resize-none rounded border border-zinc-700 bg-zinc-900 p-2 text-xs outline-none"
             placeholder="输入你想让 AI 做的事，例如：帮我总结当前笔记"
+            @keydown="handleChatInputKeydown"
           />
+          <div
+            v-if="pendingSupplement"
+            class="mb-2 rounded border border-indigo-700/60 bg-indigo-950/30 p-2 text-xs text-indigo-100"
+          >
+            <div class="mb-2">已生成正文补充，是否保留本次修改？</div>
+            <div class="flex gap-2">
+              <button class="rounded bg-emerald-700 px-2 py-1 text-white" @click="confirmKeepSupplement">保留</button>
+              <button class="rounded bg-rose-700 px-2 py-1 text-white" @click="discardSupplement">不保留</button>
+            </div>
+          </div>
           <button
             class="w-full rounded bg-indigo-500 px-3 py-2 text-sm font-medium text-white transition hover:bg-indigo-400"
             @click="sendMessage"
-            :disabled="isStreaming"
+            :disabled="isStreaming || augmentingNote"
           >
             {{ isStreaming ? '生成中...' : '发送' }}
           </button>

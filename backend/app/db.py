@@ -45,6 +45,16 @@ class Note(Base):
     )
 
 
+class NoteLink(Base):
+    __tablename__ = "note_links"
+
+    link_id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(index=True)
+    source_note_id: Mapped[int] = mapped_column(ForeignKey("notes.note_id"), index=True)
+    target_note_id: Mapped[int] = mapped_column(ForeignKey("notes.note_id"), index=True)
+    created_at: Mapped[str] = mapped_column(DateTime, server_default=func.now())
+
+
 class NoteChatSession(Base):
     __tablename__ = "note_chat_sessions"
 
