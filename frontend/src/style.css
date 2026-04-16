@@ -13,3 +13,10 @@ body,
 body {
   overflow: hidden;
 }
+
+html[data-theme='light'],
+html[data-theme='light'] body,
+html[data-theme='light'] #app {
+  background: rgb(244 244 245);
+  color: rgb(24 24 27);
+}

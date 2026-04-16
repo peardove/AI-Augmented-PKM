@@ -8,11 +8,13 @@ import 'vditor/dist/index.css'
 
 const apiBase = 'http://127.0.0.1:8001'
 const authToken = ref(localStorage.getItem('pkm_token') || '')
+const uiTheme = ref(localStorage.getItem('pkm_theme') || 'dark')
 const authUser = ref(null)
 const authMode = ref('login')
 const authUsername = ref('')
 const authNickname = ref('')
 const authPassword = ref('')
+const userMenuOpen = ref(false)
 const authStatus = ref('')
 const authError = ref('')
 const healthText = ref('检测中...')
@@ -22,6 +24,7 @@ const outgoingLinks = ref([])
 const incomingLinks = ref([])
 const editorTextareaRef = ref(null)
 const editorPreviewRef = ref(null)
+const vditorEditorRef = ref(null)
 const activeNoteId = ref(null)
 const titleInput = ref('')
 const contentInput = ref('')
@@ -53,6 +56,8 @@ const graphNodes = ref([])
 const graphEdges = ref([])
 const graphContainerRef = ref(null)
 let graphChart = null
+let vditorEditor = null
+let syncingFromVditor = false
 const chatListRef = ref(null)
 const autoScrollEnabled = ref(true)
 const chatMessages = ref(defaultChatMessages())
@@ -101,11 +106,74 @@ async function refreshEditorPreview() {
   }
   const markdown = toWikiMarkdown(String(contentInput.value || ''))
   await Vditor.preview(el, markdown, {
-    mode: 'dark',
+    mode: uiTheme.value === 'dark' ? 'dark' : 'light',
     markdown: {
       breaks: true,
     },
   })
+}
+
+async function ensureVditorEditor() {
+  if (editorViewMode.value === 'preview') {
+    return
+  }
+  await nextTick()
+  const mountEl = vditorEditorRef.value
+  if (!mountEl) {
+    return
+  }
+  if (vditorEditor) {
+    return
+  }
+  vditorEditor = new Vditor(mountEl, {
+    mode: 'ir',
+    height: '100%',
+    theme: uiTheme.value === 'dark' ? 'dark' : 'classic',
+    cache: {
+      enable: false,
+    },
+    toolbarConfig: {
+      pin: true,
+    },
+    value: contentInput.value || '',
+    after: () => {
+      if (!vditorEditor) {
+        return
+      }
+      syncingFromVditor = true
+      vditorEditor.setValue(contentInput.value || '')
+      syncingFromVditor = false
+    },
+    input: (value) => {
+      if (syncingFromVditor) {
+        return
+      }
+      contentInput.value = value
+    },
+  })
+}
+
+function destroyVditorEditor() {
+  if (!vditorEditor) {
+    return
+  }
+  try {
+    vditorEditor.destroy()
+  } catch {
+    // ignore
+  }
+  vditorEditor = null
+}
+
+function applyThemeToDocument() {
+  if (typeof document === 'undefined') {
+    return
+  }
+  document.documentElement.setAttribute('data-theme', uiTheme.value)
+}
+
+function toggleTheme() {
+  uiTheme.value = uiTheme.value === 'dark' ? 'light' : 'dark'
 }
 
 function defaultChatMessages() {
@@ -268,6 +336,7 @@ async function submitAuth() {
     localStorage.setItem('pkm_token', data.token)
     authPassword.value = ''
     authNickname.value = ''
+    userMenuOpen.value = false
     authStatus.value = authMode.value === 'register' ? '注册并登录成功' : '登录成功'
     await loadNotes()
   } catch (error) {
@@ -288,6 +357,7 @@ function logout() {
   clearPendingSupplement()
   clearRagRecommendResult()
   clearTypoIssues()
+  userMenuOpen.value = false
   localStorage.removeItem('pkm_token')
   authStatus.value = '已退出登录'
   authError.value = ''
@@ -320,10 +390,69 @@ async function changePassword() {
     if (!res.ok) {
       throw new Error(data.detail || `HTTP ${res.status}`)
     }
+    userMenuOpen.value = false
     authStatus.value = '密码修改成功'
   } catch (error) {
     authError.value = `改密失败：${error.message}`
+    authStatus.value = `改密失败：${error.message}`
   }
+}
+
+async function changeNickname() {
+  if (!authUser.value) {
+    return
+  }
+  const currentName = String(authUser.value.nickname || authUser.value.username || '').trim()
+  const nextName = window.prompt('请输入新昵称（最多24字）', currentName)
+  if (nextName === null) {
+    return
+  }
+  const nickname = nextName.trim()
+  if (!nickname) {
+    authError.value = '昵称不能为空'
+    return
+  }
+  try {
+    const res = await apiFetch('/api/auth/change-nickname', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        nickname,
+      }),
+    })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) {
+      throw new Error(data.detail || `HTTP ${res.status}`)
+    }
+    authUser.value = data.user || authUser.value
+    userMenuOpen.value = false
+    const displayName = authUser.value.nickname || authUser.value.username
+    authStatus.value = `昵称已更新：${displayName}`
+  } catch (error) {
+    authError.value = `改昵称失败：${error.message}`
+    authStatus.value = `改昵称失败：${error.message}`
+  }
+}
+
+function currentDisplayName() {
+  if (!authUser.value) {
+    return '访客'
+  }
+  return String(authUser.value.nickname || authUser.value.username || '用户')
+}
+
+function currentAvatarText() {
+  const name = currentDisplayName().trim()
+  if (!name) {
+    return 'U'
+  }
+  return name.slice(0, 1).toUpperCase()
+}
+
+function toggleUserMenu() {
+  userMenuOpen.value = !userMenuOpen.value
 }
 
 function toggleAuthMode() {
@@ -1101,6 +1230,10 @@ async function locateTypoIssue(issue) {
   await nextTick()
   const el = editorTextareaRef.value
   if (!el) {
+    if (vditorEditor) {
+      proofreadStatus.value = 'Vditor 模式暂不支持高亮定位，请直接点击“修改”。'
+      return
+    }
     proofreadStatus.value = '定位失败：当前不是编辑模式'
     return
   }
@@ -1173,6 +1306,10 @@ async function locateGrammarIssue(issue) {
   await nextTick()
   const el = editorTextareaRef.value
   if (!el) {
+    if (vditorEditor) {
+      proofreadStatus.value = 'Vditor 模式暂不支持高亮定位，请直接点击“修改”。'
+      return
+    }
     proofreadStatus.value = '定位失败：当前不是编辑模式'
     return
   }
@@ -1445,20 +1582,46 @@ function autoResizeEditorTextarea() {
 watch(contentInput, async () => {
   await nextTick()
   autoResizeEditorTextarea()
+  if (vditorEditor && !syncingFromVditor) {
+    const current = vditorEditor.getValue()
+    if (current !== contentInput.value) {
+      syncingFromVditor = true
+      vditorEditor.setValue(contentInput.value || '')
+      syncingFromVditor = false
+    }
+  }
   await refreshEditorPreview()
 })
 
 watch(editorViewMode, async (mode) => {
   if (mode === 'preview') {
+    destroyVditorEditor()
     await refreshEditorPreview()
     return
   }
+  await ensureVditorEditor()
   await nextTick()
   autoResizeEditorTextarea()
   await refreshEditorPreview()
 })
 
+watch(
+  uiTheme,
+  async () => {
+    localStorage.setItem('pkm_theme', uiTheme.value)
+    applyThemeToDocument()
+    if (vditorEditor && editorViewMode.value !== 'preview') {
+      destroyVditorEditor()
+      await nextTick()
+      await ensureVditorEditor()
+    }
+    await refreshEditorPreview()
+  },
+  { immediate: true }
+)
+
 onMounted(() => {
+  applyThemeToDocument()
   checkHealth()
   checkDb()
   if (authToken.value) {
@@ -1468,48 +1631,89 @@ onMounted(() => {
     authStatus.value = '请先登录'
   }
   nextTick(() => autoResizeEditorTextarea())
+  nextTick(() => ensureVditorEditor())
   nextTick(() => refreshEditorPreview())
 })
 
 onBeforeUnmount(() => {
   endResize()
+  destroyVditorEditor()
+  disposeGraphChart()
 })
 </script>
 
 <template>
-  <div class="relative flex h-full w-full flex-col bg-zinc-950 text-zinc-100">
+  <div
+    class="relative flex h-full w-full flex-col"
+    :class="uiTheme === 'dark' ? 'theme-dark bg-zinc-950 text-zinc-100' : 'theme-light bg-zinc-100 text-zinc-900'"
+  >
     <div
-      class="sticky top-0 z-20 flex shrink-0 items-center justify-between border-b border-zinc-800 bg-zinc-950 px-4 py-2 text-xs"
+      class="sticky top-0 z-20 flex shrink-0 items-center justify-between border-b px-4 py-2 text-xs"
+      :class="uiTheme === 'dark' ? 'border-zinc-800 bg-zinc-950' : 'border-zinc-300 bg-zinc-100'"
     >
-      <div class="text-zinc-400">{{ authStatus || '未登录' }}</div>
+      <div :class="uiTheme === 'dark' ? 'text-zinc-400' : 'text-zinc-600'">{{ authStatus || '未登录' }}</div>
       <div class="flex items-center gap-2">
-        <span v-if="authUser" class="rounded bg-zinc-800 px-2 py-1">用户：{{ authUser.username }}</span>
-        <span v-if="authUser?.nickname" class="rounded bg-zinc-800 px-2 py-1">昵称：{{ authUser.nickname }}</span>
         <button
-          v-if="authUser"
-          class="rounded bg-indigo-700 px-2 py-1 text-white"
-          @click="changePassword"
+          class="rounded px-2 py-1 text-white"
+          :class="uiTheme === 'dark' ? 'bg-zinc-700 hover:bg-zinc-600' : 'bg-amber-500 hover:bg-amber-400'"
+          @click="toggleTheme"
         >
-          修改密码
+          {{ uiTheme === 'dark' ? '亮色模式' : '暗色模式' }}
         </button>
-        <button
-          v-if="authUser"
-          class="rounded bg-rose-700 px-2 py-1 text-white"
-          @click="logout"
-        >
-          退出登录
-        </button>
+        <div v-if="authUser" class="relative">
+          <button
+            class="flex items-center gap-2 rounded border px-2 py-1"
+            :class="uiTheme === 'dark' ? 'border-zinc-700 bg-zinc-900 text-zinc-100' : 'border-zinc-300 bg-white text-zinc-900'"
+            @click="toggleUserMenu"
+          >
+            <span
+              class="flex h-6 w-6 items-center justify-center rounded-full text-[11px] font-semibold"
+              :class="uiTheme === 'dark' ? 'bg-indigo-700 text-white' : 'bg-indigo-500 text-white'"
+            >
+              {{ currentAvatarText() }}
+            </span>
+            <span class="max-w-[96px] truncate">{{ currentDisplayName() }}</span>
+            <span class="text-[10px]">▼</span>
+          </button>
+          <div
+            v-if="userMenuOpen"
+            class="absolute right-0 z-30 mt-2 w-36 rounded border p-1 shadow-lg"
+            :class="uiTheme === 'dark' ? 'border-zinc-700 bg-zinc-900' : 'border-zinc-300 bg-white'"
+          >
+            <button
+              class="w-full rounded px-2 py-1 text-left text-xs"
+              :class="uiTheme === 'dark' ? 'text-zinc-100 hover:bg-zinc-800' : 'text-zinc-900 hover:bg-zinc-100'"
+              @click="changeNickname"
+            >
+              修改昵称
+            </button>
+            <button
+              class="mt-1 w-full rounded px-2 py-1 text-left text-xs"
+              :class="uiTheme === 'dark' ? 'text-zinc-100 hover:bg-zinc-800' : 'text-zinc-900 hover:bg-zinc-100'"
+              @click="changePassword"
+            >
+              修改密码
+            </button>
+            <button
+              class="mt-1 w-full rounded px-2 py-1 text-left text-xs"
+              :class="uiTheme === 'dark' ? 'text-rose-300 hover:bg-zinc-800' : 'text-rose-700 hover:bg-zinc-100'"
+              @click="logout"
+            >
+              退出登录
+            </button>
+          </div>
+        </div>
       </div>
     </div>
     <div class="flex min-h-0 flex-1 min-w-0 overflow-hidden">
       <aside class="shrink-0 overflow-y-auto border-r border-zinc-800 p-4" :style="{ width: `${leftPaneWidth}px` }">
         <div class="mb-4 flex items-center justify-between">
           <h2 class="text-lg font-semibold">文件目录</h2>
-          <button class="rounded bg-emerald-600 px-2 py-1 text-xs" @click="createNote">
+          <button class="rounded bg-emerald-600 px-2 py-1 text-xs text-white" @click="createNote">
             新建
           </button>
         </div>
-        <ul class="space-y-2 text-sm text-zinc-300">
+        <ul class="space-y-2 text-sm" :class="uiTheme === 'dark' ? 'text-zinc-300' : 'text-zinc-800'">
           <li
             v-for="note in notes"
             :key="note.note_id"
@@ -1517,7 +1721,9 @@ onBeforeUnmount(() => {
             :class="
               activeNoteId === note.note_id
                 ? 'bg-indigo-600 text-white'
-                : 'bg-zinc-900 hover:bg-zinc-800'
+                : uiTheme === 'dark'
+                  ? 'bg-zinc-900 hover:bg-zinc-800'
+                  : 'border border-zinc-300 bg-white text-zinc-900 hover:bg-zinc-100'
             "
             :title="note.title"
             @click="openNote(note.note_id)"
@@ -1530,7 +1736,12 @@ onBeforeUnmount(() => {
           </li>
         </ul>
         <button
-          class="mt-4 w-full rounded bg-zinc-700 px-2 py-2 text-xs text-zinc-100 transition hover:bg-zinc-600 disabled:cursor-not-allowed disabled:opacity-50"
+          class="mt-4 w-full rounded px-2 py-2 text-xs transition disabled:cursor-not-allowed disabled:opacity-50"
+          :class="
+            uiTheme === 'dark'
+              ? 'bg-zinc-700 text-zinc-100 hover:bg-zinc-600'
+              : 'border border-zinc-300 bg-white text-zinc-900 hover:bg-zinc-100'
+          "
           :disabled="notes.length === 0"
           @click="openGraph"
         >
@@ -1544,14 +1755,15 @@ onBeforeUnmount(() => {
         @dblclick="resetPaneWidth('left')"
       ></div>
 
-      <main class="min-w-0 flex-1 overflow-y-auto border-r border-zinc-800 p-4">
+      <main class="min-w-0 flex-1 overflow-y-auto border-r border-zinc-800 p-4" :class="uiTheme === 'dark' ? '' : 'border-zinc-300'">
         <div class="mb-3 flex items-center gap-2">
           <h2 class="text-lg font-semibold">编辑器（Layer 2）</h2>
           <span class="text-xs text-zinc-400">{{ saveText }}</span>
         </div>
         <input
           v-model="titleInput"
-          class="mb-3 w-full rounded border border-zinc-700 bg-zinc-900 p-2 text-sm outline-none"
+          class="mb-3 w-full rounded border p-2 text-sm outline-none"
+          :class="uiTheme === 'dark' ? 'border-zinc-700 bg-zinc-900 text-zinc-100' : 'border-zinc-300 bg-white text-zinc-900'"
           placeholder="笔记标题"
         />
         <div class="mb-2 flex items-center gap-2 text-xs text-zinc-400">
@@ -1582,29 +1794,36 @@ onBeforeUnmount(() => {
           {{ editorViewMode === 'edit' ? '当前为源码编辑模式：Markdown 语法会显示为原始文本。' : '当前已开启 Markdown 渲染。' }}
         </div>
         <div class="flex h-[72%] min-h-0 flex-col gap-2">
-          <textarea
+          <div
             v-if="editorViewMode !== 'preview'"
-            ref="editorTextareaRef"
-            v-model="contentInput"
-            class="min-h-[150px] w-full resize-none rounded border border-zinc-700 bg-zinc-900 p-3 text-sm outline-none"
-            placeholder="这里先用文本框模拟编辑器，下一层再接 Vditor。"
-            @input="autoResizeEditorTextarea"
-          />
+            ref="vditorEditorRef"
+            class="editor-host min-h-[150px] w-full flex-1 overflow-hidden rounded border text-sm"
+            :class="uiTheme === 'dark' ? 'border-zinc-700 bg-zinc-900' : 'border-zinc-300 bg-white'"
+          ></div>
           <div
             v-if="editorViewMode !== 'edit'"
-            class="markdown-content min-h-[150px] flex-1 overflow-y-auto rounded border border-zinc-700 bg-zinc-900 p-3 text-sm"
+            class="markdown-content min-h-[150px] flex-1 overflow-y-auto rounded border p-3 text-sm"
+            :class="uiTheme === 'dark' ? 'border-zinc-700 bg-zinc-900 text-zinc-100' : 'border-zinc-300 bg-white text-zinc-900'"
             ref="editorPreviewRef"
             @click="handleEditorPreviewClick"
           />
         </div>
-        <div class="mt-3 rounded border border-zinc-800 bg-zinc-950 p-2 text-xs">
-          <div class="mb-2 text-zinc-400">双向链接（[[标题]]）</div>
+        <div
+          class="mt-3 rounded border p-2 text-xs"
+          :class="uiTheme === 'dark' ? 'border-zinc-800 bg-zinc-950' : 'border-zinc-300 bg-white'"
+        >
+          <div class="mb-2" :class="uiTheme === 'dark' ? 'text-zinc-400' : 'text-zinc-600'">双向链接（[[标题]]）</div>
           <div class="mb-2">
             <span class="mr-2 text-zinc-500">我链接到：</span>
             <button
               v-for="item in outgoingLinks"
               :key="`out-${item.note_id}`"
-              class="mr-1 mb-1 rounded bg-zinc-800 px-2 py-1 text-zinc-100 hover:bg-zinc-700"
+              class="mr-1 mb-1 rounded px-2 py-1"
+              :class="
+                uiTheme === 'dark'
+                  ? 'bg-zinc-800 text-zinc-100 hover:bg-zinc-700'
+                  : 'border border-zinc-300 bg-white text-zinc-900 hover:bg-zinc-100'
+              "
               @click="openNote(item.note_id)"
             >
               {{ item.title }}
@@ -1633,13 +1852,21 @@ onBeforeUnmount(() => {
             {{ ragRecommending ? '推荐中...' : '智能推荐相关文章' }}
           </button>
         </div>
-        <div class="mt-3 rounded border border-zinc-800 bg-zinc-950 p-2 text-xs">
-          <div class="mb-2 text-zinc-400">{{ ragRecommendText }}</div>
+        <div
+          class="mt-3 rounded border p-2 text-xs"
+          :class="uiTheme === 'dark' ? 'border-zinc-800 bg-zinc-950' : 'border-zinc-300 bg-white'"
+        >
+          <div class="mb-2" :class="uiTheme === 'dark' ? 'text-zinc-400' : 'text-zinc-700'">{{ ragRecommendText }}</div>
           <div>
             <button
               v-for="item in ragRecommendedNotes"
               :key="`rag-${item.note_id}`"
-              class="mr-1 mb-1 rounded bg-emerald-900/60 px-2 py-1 text-emerald-100 hover:bg-emerald-800"
+              class="mr-1 mb-1 rounded px-2 py-1"
+              :class="
+                uiTheme === 'dark'
+                  ? 'bg-emerald-900/60 text-emerald-100 hover:bg-emerald-800'
+                  : 'border border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
+              "
               @click="openNote(item.note_id)"
             >
               {{ item.title }}
@@ -1648,20 +1875,31 @@ onBeforeUnmount(() => {
           </div>
           <div
             v-if="ragLinkConfirmVisible"
-            class="mt-2 rounded border border-emerald-800/60 bg-emerald-950/30 p-2 text-zinc-200"
+            class="mt-2 rounded border p-2"
+            :class="
+              uiTheme === 'dark'
+                ? 'border-emerald-800/60 bg-emerald-950/30 text-zinc-200'
+                : 'border-emerald-300 bg-emerald-50 text-zinc-800'
+            "
           >
             <div class="mb-2">是否将以上文章用双向链接建立关联？</div>
             <div class="flex gap-2">
               <button class="rounded bg-emerald-700 px-2 py-1 text-white" @click="confirmBuildRagLinks">是</button>
-              <button class="rounded bg-zinc-700 px-2 py-1 text-white" @click="rejectBuildRagLinks">否</button>
+              <button
+                class="rounded px-2 py-1 text-white"
+                :class="uiTheme === 'dark' ? 'bg-zinc-700' : 'bg-zinc-500'"
+                @click="rejectBuildRagLinks"
+              >
+                否
+              </button>
             </div>
           </div>
         </div>
         <div class="mt-3 flex gap-2">
-          <button class="rounded bg-indigo-500 px-4 py-2 text-sm font-medium" @click="saveCurrentNote">
+          <button class="rounded bg-indigo-500 px-4 py-2 text-sm font-medium text-white" @click="saveCurrentNote">
             保存
           </button>
-          <button class="rounded bg-rose-600 px-4 py-2 text-sm font-medium" @click="deleteCurrentNote">
+          <button class="rounded bg-rose-600 px-4 py-2 text-sm font-medium text-white" @click="deleteCurrentNote">
             删除
           </button>
         </div>
@@ -1673,16 +1911,26 @@ onBeforeUnmount(() => {
         @dblclick="resetPaneWidth('right')"
       ></div>
 
-      <section class="min-w-0 shrink-0 overflow-y-auto p-4" :style="{ width: `${rightPaneWidth}px` }">
+      <section
+        class="min-w-0 shrink-0 overflow-y-auto p-4"
+        :class="uiTheme === 'dark' ? '' : 'bg-zinc-100 text-zinc-900'"
+        :style="{ width: `${rightPaneWidth}px` }"
+      >
         <div class="mb-4 flex items-center justify-between">
           <h2 class="text-lg font-semibold">AI 侧边栏（流式已接入）</h2>
           <span class="text-xs text-zinc-400">{{ chatStatus }}</span>
         </div>
         <div class="space-y-3 text-sm">
-          <div class="rounded border border-zinc-700 bg-zinc-900 p-3">
+          <div
+            class="rounded border p-3"
+            :class="uiTheme === 'dark' ? 'border-zinc-700 bg-zinc-900' : 'border-zinc-300 bg-white text-zinc-900'"
+          >
             后端状态：{{ healthText }}
           </div>
-          <div class="rounded border border-zinc-700 bg-zinc-900 p-3">
+          <div
+            class="rounded border p-3"
+            :class="uiTheme === 'dark' ? 'border-zinc-700 bg-zinc-900' : 'border-zinc-300 bg-white text-zinc-900'"
+          >
             数据库状态：{{ dbText }}
           </div>
           <button
@@ -1692,7 +1940,10 @@ onBeforeUnmount(() => {
             检测数据库连接
           </button>
         </div>
-        <div class="mt-4 rounded border border-zinc-800 bg-zinc-950 p-3">
+        <div
+          class="mt-4 rounded border p-3"
+          :class="uiTheme === 'dark' ? 'border-zinc-800 bg-zinc-950' : 'border-zinc-300 bg-white'"
+        >
           <div class="mb-2 flex items-center justify-between">
             <div class="text-xs text-zinc-400">会话列表（当前笔记）</div>
             <div class="flex items-center gap-1">
@@ -1719,7 +1970,10 @@ onBeforeUnmount(() => {
               </button>
             </div>
           </div>
-          <div class="mb-3 max-h-28 overflow-y-auto rounded border border-zinc-800 bg-zinc-900 p-2">
+          <div
+            class="mb-3 max-h-28 overflow-y-auto rounded border p-2"
+            :class="uiTheme === 'dark' ? 'border-zinc-800 bg-zinc-900' : 'border-zinc-300 bg-white'"
+          >
             <div
               v-for="session in chatSessions"
               :key="session.session_id"
@@ -1727,7 +1981,9 @@ onBeforeUnmount(() => {
               :class="
                 activeSessionId === session.session_id
                   ? 'bg-indigo-600 text-white'
-                  : 'bg-zinc-800 text-zinc-100 hover:bg-zinc-700'
+                  : uiTheme === 'dark'
+                    ? 'bg-zinc-800 text-zinc-100 hover:bg-zinc-700'
+                    : 'border border-zinc-300 bg-white text-zinc-900 hover:bg-zinc-100'
               "
               @click="openChatSession(session.session_id)"
             >
@@ -1740,9 +1996,17 @@ onBeforeUnmount(() => {
           </div>
 
           <div class="mb-2 text-xs text-zinc-400">聊天区域（真实流式回复）</div>
-          <div class="mb-2 rounded border border-zinc-800 bg-zinc-900 p-2 text-xs">
+          <div
+            class="mb-2 rounded border p-2 text-xs"
+            :class="uiTheme === 'dark' ? 'border-zinc-800 bg-zinc-900' : 'border-zinc-300 bg-white text-zinc-900'"
+          >
             <button
-              class="mb-2 rounded bg-zinc-800 px-2 py-1 text-zinc-100 hover:bg-zinc-700"
+              class="mb-2 rounded px-2 py-1"
+              :class="
+                uiTheme === 'dark'
+                  ? 'bg-zinc-800 text-zinc-100 hover:bg-zinc-700'
+                  : 'border border-zinc-300 bg-white text-zinc-900 hover:bg-zinc-100'
+              "
               @click="proofreadExpanded = !proofreadExpanded"
             >
               {{ proofreadExpanded ? '收起内容校对' : '内容校对' }}
@@ -1757,57 +2021,97 @@ onBeforeUnmount(() => {
                   {{ proofreading ? '校对中...' : '错别字校对' }}
                 </button>
                 <button
-                  class="rounded bg-zinc-700 px-2 py-1 text-zinc-300"
+                  class="rounded px-2 py-1"
+                  :class="uiTheme === 'dark' ? 'bg-zinc-700 text-zinc-300' : 'bg-zinc-500 text-white'"
                   :disabled="proofreading || augmentingNote"
                   @click="runGrammarProofread"
                 >
                   {{ proofreading ? '检测中...' : '病句检测' }}
                 </button>
               </div>
-              <div class="text-[11px] text-zinc-400">{{ proofreadStatus }}</div>
-              <div v-if="typoIssues.length > 0" class="max-h-44 space-y-2 overflow-y-auto rounded border border-zinc-800 bg-zinc-950 p-2">
+              <div class="text-[11px]" :class="uiTheme === 'dark' ? 'text-zinc-400' : 'text-zinc-700'">{{ proofreadStatus }}</div>
+              <div
+                v-if="typoIssues.length > 0"
+                class="max-h-44 space-y-2 overflow-y-auto rounded border p-2"
+                :class="uiTheme === 'dark' ? 'border-zinc-800 bg-zinc-950' : 'border-zinc-300 bg-white'"
+              >
                 <div
                   v-for="issue in typoIssues"
                   :key="issue.id"
-                  class="rounded border border-zinc-800 bg-zinc-900 p-2"
+                  class="rounded border p-2"
+                  :class="uiTheme === 'dark' ? 'border-zinc-800 bg-zinc-900' : 'border-zinc-300 bg-zinc-50'"
                 >
-                  <div class="mb-1 text-zinc-200">
-                    <span class="text-zinc-400">疑似：</span>
+                  <div class="mb-1" :class="uiTheme === 'dark' ? 'text-zinc-200' : 'text-zinc-900'">
+                    <span :class="uiTheme === 'dark' ? 'text-zinc-400' : 'text-zinc-600'">疑似：</span>
                     <span class="text-rose-300">{{ issue.wrong }}</span>
-                    <span class="mx-1 text-zinc-500">→</span>
+                    <span class="mx-1" :class="uiTheme === 'dark' ? 'text-zinc-500' : 'text-zinc-600'">→</span>
                     <span class="text-emerald-300">{{ issue.suggestion }}</span>
                   </div>
-                  <div v-if="issue.explanation" class="mb-2 text-[11px] text-zinc-500">{{ issue.explanation }}</div>
+                  <div
+                    v-if="issue.explanation"
+                    class="mb-2 text-[11px]"
+                    :class="uiTheme === 'dark' ? 'text-zinc-500' : 'text-zinc-700'"
+                  >
+                    {{ issue.explanation }}
+                  </div>
                   <div class="flex gap-2">
-                    <button class="rounded bg-zinc-700 px-2 py-1 text-[11px] text-white" @click="locateTypoIssue(issue)">定位</button>
-                    <button class="rounded bg-zinc-600 px-2 py-1 text-[11px] text-white" @click="ignoreTypoIssue(issue)">忽略</button>
+                    <button
+                      class="rounded px-2 py-1 text-[11px] text-white"
+                      :class="uiTheme === 'dark' ? 'bg-zinc-700' : 'bg-zinc-600'"
+                      @click="locateTypoIssue(issue)"
+                    >
+                      定位
+                    </button>
+                    <button
+                      class="rounded px-2 py-1 text-[11px] text-white"
+                      :class="uiTheme === 'dark' ? 'bg-zinc-600' : 'bg-zinc-500'"
+                      @click="ignoreTypoIssue(issue)"
+                    >
+                      忽略
+                    </button>
                     <button class="rounded bg-emerald-700 px-2 py-1 text-[11px] text-white" @click="applyTypoIssue(issue)">修改</button>
                   </div>
                 </div>
               </div>
               <div
                 v-if="grammarIssues.length > 0"
-                class="max-h-44 space-y-2 overflow-y-auto rounded border border-zinc-800 bg-zinc-950 p-2"
+                class="max-h-44 space-y-2 overflow-y-auto rounded border p-2"
+                :class="uiTheme === 'dark' ? 'border-zinc-800 bg-zinc-950' : 'border-zinc-300 bg-white'"
               >
                 <div
                   v-for="issue in grammarIssues"
                   :key="issue.id"
-                  class="rounded border border-zinc-800 bg-zinc-900 p-2"
+                  class="rounded border p-2"
+                  :class="uiTheme === 'dark' ? 'border-zinc-800 bg-zinc-900' : 'border-zinc-300 bg-zinc-50'"
                 >
-                  <div class="mb-1 text-zinc-200">
-                    <span class="text-zinc-400">病句：</span>
+                  <div class="mb-1" :class="uiTheme === 'dark' ? 'text-zinc-200' : 'text-zinc-900'">
+                    <span :class="uiTheme === 'dark' ? 'text-zinc-400' : 'text-zinc-600'">病句：</span>
                     <span class="text-rose-300">{{ issue.original }}</span>
                   </div>
-                  <div class="mb-1 text-zinc-200">
-                    <span class="text-zinc-400">建议：</span>
+                  <div class="mb-1" :class="uiTheme === 'dark' ? 'text-zinc-200' : 'text-zinc-900'">
+                    <span :class="uiTheme === 'dark' ? 'text-zinc-400' : 'text-zinc-600'">建议：</span>
                     <span class="text-emerald-300">{{ issue.suggestion }}</span>
                   </div>
-                  <div v-if="issue.explanation" class="mb-2 text-[11px] text-zinc-500">{{ issue.explanation }}</div>
+                  <div
+                    v-if="issue.explanation"
+                    class="mb-2 text-[11px]"
+                    :class="uiTheme === 'dark' ? 'text-zinc-500' : 'text-zinc-700'"
+                  >
+                    {{ issue.explanation }}
+                  </div>
                   <div class="flex gap-2">
-                    <button class="rounded bg-zinc-700 px-2 py-1 text-[11px] text-white" @click="locateGrammarIssue(issue)">
+                    <button
+                      class="rounded px-2 py-1 text-[11px] text-white"
+                      :class="uiTheme === 'dark' ? 'bg-zinc-700' : 'bg-zinc-600'"
+                      @click="locateGrammarIssue(issue)"
+                    >
                       定位
                     </button>
-                    <button class="rounded bg-zinc-600 px-2 py-1 text-[11px] text-white" @click="ignoreGrammarIssue(issue)">
+                    <button
+                      class="rounded px-2 py-1 text-[11px] text-white"
+                      :class="uiTheme === 'dark' ? 'bg-zinc-600' : 'bg-zinc-500'"
+                      @click="ignoreGrammarIssue(issue)"
+                    >
                       忽略
                     </button>
                     <button class="rounded bg-emerald-700 px-2 py-1 text-[11px] text-white" @click="applyGrammarIssue(issue)">
@@ -1818,13 +2122,22 @@ onBeforeUnmount(() => {
               </div>
             </div>
           </div>
-          <div class="mb-2 rounded border border-zinc-800 bg-zinc-900 p-2 text-xs">
-            <div class="mb-2 text-zinc-400">状态机（两按钮四状态）</div>
+          <div
+            class="mb-2 rounded border p-2 text-xs"
+            :class="uiTheme === 'dark' ? 'border-zinc-800 bg-zinc-900' : 'border-zinc-300 bg-white text-zinc-900'"
+          >
+            <div class="mb-2" :class="uiTheme === 'dark' ? 'text-zinc-400' : 'text-zinc-700'">状态机（两按钮四状态）</div>
             <div class="mb-2 flex items-center gap-2">
-              <span class="text-zinc-500">功能模式：</span>
+              <span :class="uiTheme === 'dark' ? 'text-zinc-500' : 'text-zinc-700'">功能模式：</span>
               <button
                 class="rounded px-2 py-1"
-                :class="assistantMode === 'dialogue' ? 'bg-indigo-600 text-white' : 'bg-zinc-800 text-zinc-300'"
+                :class="
+                  assistantMode === 'dialogue'
+                    ? 'bg-indigo-600 text-white'
+                    : uiTheme === 'dark'
+                      ? 'bg-zinc-800 text-zinc-300'
+                      : 'border border-zinc-300 bg-white text-zinc-900'
+                "
                 @click="assistantMode = 'dialogue'"
               >
                 对话模式
@@ -1832,13 +2145,20 @@ onBeforeUnmount(() => {
               <div class="relative inline-flex items-center">
                 <button
                   class="rounded px-2 py-1"
-                  :class="assistantMode === 'assist' ? 'bg-indigo-600 text-white' : 'bg-zinc-800 text-zinc-300'"
+                  :class="
+                    assistantMode === 'assist'
+                      ? 'bg-indigo-600 text-white'
+                      : uiTheme === 'dark'
+                        ? 'bg-zinc-800 text-zinc-300'
+                        : 'border border-zinc-300 bg-white text-zinc-900'
+                  "
                   @click="assistantMode = 'assist'"
                 >
                   智能伴写
                 </button>
                 <span
-                  class="absolute -right-2 -top-2 flex h-4 w-4 items-center justify-center rounded-full bg-zinc-700 text-[10px] text-zinc-200"
+                  class="absolute -right-2 -top-2 flex h-4 w-4 items-center justify-center rounded-full text-[10px]"
+                  :class="uiTheme === 'dark' ? 'bg-zinc-700 text-zinc-200' : 'bg-zinc-300 text-zinc-800'"
                   title="在智能伴写模式下，你可以在输入框里直接描述需求（如总结、提炼疑问），AI 会把生成内容补充到正文后面，并由你确认保留。"
                 >
                   ?
@@ -1846,17 +2166,29 @@ onBeforeUnmount(() => {
               </div>
             </div>
             <div class="mb-1 flex items-center gap-2">
-              <span class="text-zinc-500">场景模式：</span>
+              <span :class="uiTheme === 'dark' ? 'text-zinc-500' : 'text-zinc-700'">场景模式：</span>
               <button
                 class="rounded px-2 py-1"
-                :class="sceneMode === 'study' ? 'bg-emerald-600 text-white' : 'bg-zinc-800 text-zinc-300'"
+                :class="
+                  sceneMode === 'study'
+                    ? 'bg-emerald-600 text-white'
+                    : uiTheme === 'dark'
+                      ? 'bg-zinc-800 text-zinc-300'
+                      : 'border border-zinc-300 bg-white text-zinc-900'
+                "
                 @click="sceneMode = 'study'"
               >
                 学习模式
               </button>
               <button
                 class="rounded px-2 py-1"
-                :class="sceneMode === 'diary' ? 'bg-emerald-600 text-white' : 'bg-zinc-800 text-zinc-300'"
+                :class="
+                  sceneMode === 'diary'
+                    ? 'bg-emerald-600 text-white'
+                    : uiTheme === 'dark'
+                      ? 'bg-zinc-800 text-zinc-300'
+                      : 'border border-zinc-300 bg-white text-zinc-900'
+                "
                 @click="sceneMode = 'diary'"
               >
                 日记模式
@@ -1865,14 +2197,21 @@ onBeforeUnmount(() => {
           </div>
           <div
             ref="chatListRef"
-            class="mb-3 h-64 max-h-[50vh] space-y-2 overflow-y-auto rounded border border-zinc-800 bg-zinc-900 p-2"
+            class="mb-3 h-64 max-h-[50vh] space-y-2 overflow-y-auto rounded border p-2"
+            :class="uiTheme === 'dark' ? 'border-zinc-800 bg-zinc-900' : 'border-zinc-300 bg-white'"
             @scroll="handleChatScroll"
           >
             <div
               v-for="(msg, idx) in chatMessages"
               :key="idx"
               class="rounded px-2 py-1 text-xs leading-5"
-              :class="msg.role === 'user' ? 'bg-indigo-600 text-white' : 'bg-zinc-800 text-zinc-100'"
+              :class="
+                msg.role === 'user'
+                  ? 'bg-indigo-600 text-white'
+                  : uiTheme === 'dark'
+                    ? 'bg-zinc-800 text-zinc-100'
+                    : 'border border-zinc-300 bg-white text-zinc-900'
+              "
             >
               <span class="mr-1 font-semibold">{{ msg.role === 'user' ? '你' : 'AI' }}:</span>
               <div class="markdown-content chat-markdown mt-1" v-html="renderMarkdown(msg.content, false)"></div>
@@ -1880,7 +2219,8 @@ onBeforeUnmount(() => {
           </div>
           <textarea
             v-model="chatInput"
-            class="mb-2 h-20 w-full resize-none rounded border border-zinc-700 bg-zinc-900 p-2 text-xs outline-none"
+            class="mb-2 h-20 w-full resize-none rounded border p-2 text-xs outline-none"
+            :class="uiTheme === 'dark' ? 'border-zinc-700 bg-zinc-900 text-zinc-100' : 'border-zinc-300 bg-white text-zinc-900'"
             placeholder="输入你想让 AI 做的事，例如：帮我总结当前笔记"
             @keydown="handleChatInputKeydown"
           />
@@ -2011,5 +2351,136 @@ onBeforeUnmount(() => {
 
 .chat-markdown:deep(p:first-child) {
   margin-top: 0;
+}
+
+:global(html[data-theme='dark']) :deep(.editor-host .vditor) {
+  height: 100% !important;
+  border: none !important;
+  background: rgb(24 24 27) !important;
+}
+
+:global(html[data-theme='light']) :deep(.editor-host .vditor) {
+  height: 100% !important;
+  border: none !important;
+  background: #ffffff !important;
+}
+
+:global(html[data-theme='dark']) :deep(.editor-host .vditor-toolbar) {
+  background: rgb(39 39 42) !important;
+  border-bottom: 1px solid rgb(63 63 70) !important;
+}
+
+:global(html[data-theme='light']) :deep(.editor-host .vditor-toolbar) {
+  background: rgb(244 244 245) !important;
+  border-bottom: 1px solid rgb(212 212 216) !important;
+}
+
+:global(html[data-theme='dark']) :deep(.editor-host .vditor-ir pre.vditor-reset),
+:global(html[data-theme='dark']) :deep(.editor-host .vditor-reset),
+:global(html[data-theme='dark']) :deep(.editor-host .vditor-reset *) {
+  color: rgb(228 228 231) !important;
+  opacity: 1 !important;
+}
+
+:global(html[data-theme='light']) :deep(.editor-host .vditor-ir pre.vditor-reset),
+:global(html[data-theme='light']) :deep(.editor-host .vditor-reset),
+:global(html[data-theme='light']) :deep(.editor-host .vditor-reset *) {
+  color: rgb(24 24 27) !important;
+  opacity: 1 !important;
+}
+
+:global(html[data-theme='dark']) :deep(.markdown-content .vditor-reset),
+:global(html[data-theme='dark']) :deep(.markdown-content .vditor-reset *) {
+  color: rgb(228 228 231) !important;
+  opacity: 1 !important;
+}
+
+:global(html[data-theme='light']) :deep(.markdown-content .vditor-reset),
+:global(html[data-theme='light']) :deep(.markdown-content .vditor-reset *) {
+  color: rgb(24 24 27) !important;
+  opacity: 1 !important;
+}
+
+:global(html[data-theme='light']) :deep(.markdown-content) {
+  background: #ffffff !important;
+  color: rgb(24 24 27) !important;
+}
+
+:global(html[data-theme='dark']) :deep(.markdown-content .vditor),
+:global(html[data-theme='dark']) :deep(.markdown-content .vditor-reset) {
+  background: rgb(24 24 27) !important;
+}
+
+:global(html[data-theme='light']) :deep(.markdown-content .vditor),
+:global(html[data-theme='light']) :deep(.markdown-content .vditor-reset) {
+  background: #ffffff !important;
+}
+
+/* 暗色兜底：强制 Vditor 文字与输入光标可见 */
+:global(html[data-theme='dark']) :deep(.editor-host .vditor-ir__node),
+:global(html[data-theme='dark']) :deep(.editor-host .vditor-ir pre),
+:global(html[data-theme='dark']) :deep(.editor-host .vditor-ir pre *),
+:global(html[data-theme='dark']) :deep(.editor-host .vditor-wysiwyg),
+:global(html[data-theme='dark']) :deep(.editor-host .vditor-wysiwyg *),
+:global(html[data-theme='dark']) :deep(.editor-host .vditor-sv),
+:global(html[data-theme='dark']) :deep(.editor-host .vditor-sv *) {
+  color: rgb(228 228 231) !important;
+  -webkit-text-fill-color: rgb(228 228 231) !important;
+  opacity: 1 !important;
+}
+
+:global(html[data-theme='dark']) :deep(.editor-host .vditor-ir__caret) {
+  border-color: rgb(228 228 231) !important;
+}
+
+/* 亮色全局适配：把原暗色卡片/边框/文字自动转成浅色系 */
+:global(html[data-theme='light']) :deep(.theme-light .bg-zinc-950) {
+  background-color: rgb(244 244 245) !important;
+}
+
+:global(html[data-theme='light']) :deep(.theme-light .bg-zinc-900),
+:global(html[data-theme='light']) :deep(.theme-light .bg-zinc-900\/60),
+:global(html[data-theme='light']) :deep(.theme-light .bg-zinc-900\/30) {
+  background-color: rgb(255 255 255) !important;
+}
+
+:global(html[data-theme='light']) :deep(.theme-light .bg-zinc-800),
+:global(html[data-theme='light']) :deep(.theme-light .bg-zinc-800\/80) {
+  background-color: rgb(228 228 231) !important;
+}
+
+:global(html[data-theme='light']) :deep(.theme-light .bg-zinc-700) {
+  background-color: rgb(212 212 216) !important;
+}
+
+:global(html[data-theme='light']) :deep(.theme-light .border-zinc-900),
+:global(html[data-theme='light']) :deep(.theme-light .border-zinc-800),
+:global(html[data-theme='light']) :deep(.theme-light .border-zinc-700) {
+  border-color: rgb(212 212 216) !important;
+}
+
+:global(html[data-theme='light']) :deep(.theme-light .text-zinc-100),
+:global(html[data-theme='light']) :deep(.theme-light .text-zinc-200),
+:global(html[data-theme='light']) :deep(.theme-light .text-zinc-300),
+:global(html[data-theme='light']) :deep(.theme-light .text-zinc-400),
+:global(html[data-theme='light']) :deep(.theme-light .text-zinc-500),
+:global(html[data-theme='light']) :deep(.theme-light .text-zinc-600) {
+  color: rgb(39 39 42) !important;
+}
+
+:global(html[data-theme='light']) :deep(.theme-light .hover\:bg-zinc-800:hover),
+:global(html[data-theme='light']) :deep(.theme-light .hover\:bg-zinc-700:hover),
+:global(html[data-theme='light']) :deep(.theme-light .hover\:bg-zinc-600:hover) {
+  background-color: rgb(212 212 216) !important;
+}
+
+:global(html[data-theme='light']) :deep(.theme-light .markdown-content code) {
+  background: rgb(228 228 231) !important;
+  color: rgb(39 39 42) !important;
+}
+
+:global(html[data-theme='light']) :deep(.theme-light .markdown-content pre) {
+  background: rgb(244 244 245) !important;
+  color: rgb(39 39 42) !important;
 }
 </style>

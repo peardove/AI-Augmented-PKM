@@ -62,6 +62,26 @@ if pg_enabled():
 local_embedding_model = None
 local_embedding_model_error = ""
 LOCAL_EMBEDDING_MODEL_NAME = os.getenv("LOCAL_EMBEDDING_MODEL", "BAAI/bge-small-zh-v1.5").strip()
+LOCAL_EMBEDDING_MODEL_PATH = os.getenv("LOCAL_EMBEDDING_MODEL_PATH", "").strip()
+
+
+def resolve_local_embedding_source() -> str:
+    """
+    优先使用 .env 中配置的本地绝对路径；
+    未配置路径时，回退到 LOCAL_EMBEDDING_MODEL（通常是已缓存模型名）。
+    """
+    if LOCAL_EMBEDDING_MODEL_PATH:
+        configured = Path(LOCAL_EMBEDDING_MODEL_PATH).expanduser()
+        if not configured.is_absolute():
+            raise RuntimeError(
+                "LOCAL_EMBEDDING_MODEL_PATH 必须是本地绝对路径，例如 D:/AI_Models_Cache/models--BAAI--bge-small-zh-v1.5"
+            )
+        if not configured.exists():
+            raise RuntimeError(
+                f"LOCAL_EMBEDDING_MODEL_PATH 不存在：{configured}"
+            )
+        return str(configured)
+    return LOCAL_EMBEDDING_MODEL_NAME
 
 
 def get_local_embedding_model() -> SentenceTransformer:
@@ -69,7 +89,12 @@ def get_local_embedding_model() -> SentenceTransformer:
     global local_embedding_model_error
     if local_embedding_model is None:
         try:
-            local_embedding_model = SentenceTransformer(LOCAL_EMBEDDING_MODEL_NAME)
+            model_source = resolve_local_embedding_source()
+            # 强制只读取本地文件，避免启动时访问 HuggingFace 网络。
+            local_embedding_model = SentenceTransformer(
+                model_source,
+                local_files_only=True,
+            )
             local_embedding_model_error = ""
         except Exception as error:
             local_embedding_model_error = str(error)
@@ -193,6 +218,10 @@ class AuthLoginRequest(BaseModel):
 class AuthChangePasswordRequest(BaseModel):
     old_password: str
     new_password: str
+
+
+class AuthChangeNicknameRequest(BaseModel):
+    nickname: str
 
 
 WIKILINK_PATTERN = re.compile(r"\[\[([^\[\]\n]+?)\]\]")
@@ -405,6 +434,35 @@ async def change_password(
         user.password_hash = hash_password(new_password)
         await session.commit()
         return {"ok": True}
+
+
+@app.post("/api/auth/change-nickname")
+async def change_nickname(
+    payload: AuthChangeNicknameRequest,
+    current_user: User = Depends(get_current_user),
+):
+    nickname = payload.nickname.strip()
+    if not nickname:
+        raise HTTPException(status_code=400, detail="昵称不能为空")
+    if len(nickname) > 24:
+        raise HTTPException(status_code=400, detail="昵称最多 24 个字符")
+
+    async with session_maker() as session:
+        result = await session.execute(select(User).where(User.user_id == current_user.user_id))
+        user = result.scalar_one_or_none()
+        if user is None:
+            raise HTTPException(status_code=401, detail="用户不存在，请重新登录")
+        user.nickname = nickname
+        await session.commit()
+        await session.refresh(user)
+        return {
+            "ok": True,
+            "user": {
+                "user_id": user.user_id,
+                "username": user.username,
+                "nickname": user.nickname,
+            },
+        }
 
 
 @app.get("/api/health")
