@@ -1,5 +1,5 @@
 """
-PostgreSQL + pgvector：与 MySQL 业务库并行，用于后续 RAG 向量检索。
+PostgreSQL + pgvector：与 MySQL 业务库并行，用于 RAG 向量检索。
 表结构与 MySQL 的 notes 通过 note_id 逻辑关联（不做跨库外键）。
 """
 
@@ -17,17 +17,12 @@ class PGBase(DeclarativeBase):
     pass
 
 
-def _embedding_dim() -> int:
-    raw = os.getenv("EMBEDDING_DIM", "1536").strip()
-    try:
-        return max(1, int(raw))
-    except ValueError:
-        return 1536
+LOCAL_EMBEDDING_DIM = 512
 
 
 def embedding_vector_type():
-    """动态维度，便于与所选 embedding 模型一致。"""
-    return Vector(_embedding_dim())
+    """固定维度：BAAI/bge-small-zh-v1.5 对应 512 维。"""
+    return Vector(LOCAL_EMBEDDING_DIM)
 
 
 class NoteEmbeddingChunk(PGBase):
@@ -88,4 +83,6 @@ async def check_pgvector_extension(engine: AsyncEngine) -> bool:
 
 async def init_pg_db(engine: AsyncEngine) -> None:
     async with engine.begin() as conn:
+        # RAG 向量表属于可重建缓存表。为确保维度切换后不冲突，启动时重建该表。
+        await conn.execute(text("DROP TABLE IF EXISTS note_embedding_chunks"))
         await conn.run_sync(PGBase.metadata.create_all)

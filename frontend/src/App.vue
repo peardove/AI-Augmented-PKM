@@ -2,6 +2,9 @@
 import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { marked } from 'marked'
 import DOMPurify from 'dompurify'
+import * as echarts from 'echarts'
+import Vditor from 'vditor'
+import 'vditor/dist/index.css'
 
 const apiBase = 'http://127.0.0.1:8001'
 const authToken = ref(localStorage.getItem('pkm_token') || '')
@@ -18,6 +21,7 @@ const notes = ref([])
 const outgoingLinks = ref([])
 const incomingLinks = ref([])
 const editorTextareaRef = ref(null)
+const editorPreviewRef = ref(null)
 const activeNoteId = ref(null)
 const titleInput = ref('')
 const contentInput = ref('')
@@ -39,6 +43,16 @@ const typoIssues = ref([])
 const grammarIssues = ref([])
 const augmentingNote = ref(false)
 const pendingSupplement = ref(null)
+const ragRecommending = ref(false)
+const ragRecommendText = ref('尚未推荐')
+const ragRecommendedNotes = ref([])
+const ragLinkConfirmVisible = ref(false)
+const graphVisible = ref(false)
+const graphLoading = ref(false)
+const graphNodes = ref([])
+const graphEdges = ref([])
+const graphContainerRef = ref(null)
+let graphChart = null
 const chatListRef = ref(null)
 const autoScrollEnabled = ref(true)
 const chatMessages = ref(defaultChatMessages())
@@ -76,6 +90,24 @@ function renderMarkdown(raw, enableWikiLinks = false) {
   return DOMPurify.sanitize(unsafeHtml)
 }
 
+async function refreshEditorPreview() {
+  if (editorViewMode.value === 'edit') {
+    return
+  }
+  await nextTick()
+  const el = editorPreviewRef.value
+  if (!el) {
+    return
+  }
+  const markdown = toWikiMarkdown(String(contentInput.value || ''))
+  await Vditor.preview(el, markdown, {
+    mode: 'dark',
+    markdown: {
+      breaks: true,
+    },
+  })
+}
+
 function defaultChatMessages() {
   return [
     {
@@ -87,6 +119,8 @@ function defaultChatMessages() {
 
 const AI_SUPPLEMENT_START = '<!-- AI_SUPPLEMENT_START -->'
 const AI_SUPPLEMENT_END = '<!-- AI_SUPPLEMENT_END -->'
+const RAG_LINK_BLOCK_START = '<!-- RAG_RELATED_LINKS_START -->'
+const RAG_LINK_BLOCK_END = '<!-- RAG_RELATED_LINKS_END -->'
 
 function stripExistingAiSupplement(source) {
   const text = String(source || '')
@@ -116,6 +150,35 @@ function clearTypoIssues() {
 
 function clearPendingSupplement() {
   pendingSupplement.value = null
+}
+
+function clearRagRecommendResult() {
+  ragRecommendedNotes.value = []
+  ragRecommendText.value = '尚未推荐'
+  ragLinkConfirmVisible.value = false
+}
+
+function stripExistingRagLinkBlock(source) {
+  const text = String(source || '')
+  const pattern = new RegExp(`${RAG_LINK_BLOCK_START}[\\s\\S]*?${RAG_LINK_BLOCK_END}`, 'g')
+  return text.replace(pattern, '').trimEnd()
+}
+
+function buildRagLinkBlock(relatedNotes) {
+  const links = relatedNotes
+    .map((item) => String(item?.title || '').trim())
+    .filter((title) => !!title)
+    .map((title) => `- [[${title}]]`)
+  return [
+    '---',
+    '',
+    RAG_LINK_BLOCK_START,
+    '### 相关文章关联记录',
+    '以下文章经智能检索后与你的当前笔记存在较高语义相关性，已建立双向链接：',
+    '',
+    ...links,
+    RAG_LINK_BLOCK_END,
+  ].join('\n')
 }
 
 function authHeaders(extraHeaders = {}) {
@@ -223,6 +286,7 @@ function logout() {
   activeSessionId.value = null
   chatMessages.value = defaultChatMessages()
   clearPendingSupplement()
+  clearRagRecommendResult()
   clearTypoIssues()
   localStorage.removeItem('pkm_token')
   authStatus.value = '已退出登录'
@@ -311,6 +375,7 @@ async function openNote(noteId) {
     contentInput.value = note.content_md
     saveText.value = '已加载'
     clearPendingSupplement()
+    clearRagRecommendResult()
     clearTypoIssues()
     await nextTick()
     autoResizeEditorTextarea()
@@ -338,6 +403,7 @@ async function createNote() {
     }
     const note = await res.json()
     clearPendingSupplement()
+    clearRagRecommendResult()
     clearTypoIssues()
     await loadNotes()
     await openNote(note.note_id)
@@ -399,6 +465,7 @@ async function deleteCurrentNote() {
     activeSessionId.value = null
     chatMessages.value = defaultChatMessages()
     clearPendingSupplement()
+    clearRagRecommendResult()
     clearTypoIssues()
     saveText.value = '删除成功'
     await loadNotes()
@@ -424,6 +491,187 @@ async function loadNoteLinks(noteId) {
   } catch (error) {
     outgoingLinks.value = []
     incomingLinks.value = []
+  }
+}
+
+async function recommendRelatedNotes() {
+  if (!activeNoteId.value) {
+    ragRecommendText.value = '请先选择一篇笔记'
+    return
+  }
+  if (!String(contentInput.value || '').trim()) {
+    ragRecommendedNotes.value = []
+    ragRecommendText.value = '当前笔记内容为空，无法推荐'
+    return
+  }
+
+  ragRecommending.value = true
+  ragRecommendText.value = '正在检索相关文章...'
+  try {
+    const res = await apiFetch('/api/rag/recommend-related', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        note_id: activeNoteId.value,
+        note_title: titleInput.value || '',
+        note_content: contentInput.value || '',
+        similarity_threshold: 0.75,
+        max_results: 3,
+      }),
+    })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) {
+      throw new Error(data.detail || `HTTP ${res.status}`)
+    }
+    ragRecommendedNotes.value = Array.isArray(data.related_notes) ? data.related_notes : []
+    ragRecommendText.value = String(data.message || '检索完成')
+    ragLinkConfirmVisible.value = ragRecommendedNotes.value.length > 0
+  } catch (error) {
+    ragRecommendedNotes.value = []
+    ragRecommendText.value = `检索失败：${error.message}`
+    ragLinkConfirmVisible.value = false
+  } finally {
+    ragRecommending.value = false
+  }
+}
+
+function rejectBuildRagLinks() {
+  ragLinkConfirmVisible.value = false
+}
+
+async function confirmBuildRagLinks() {
+  if (!ragRecommendedNotes.value.length) {
+    ragLinkConfirmVisible.value = false
+    return
+  }
+
+  const cleanContent = stripExistingRagLinkBlock(contentInput.value)
+  const block = buildRagLinkBlock(ragRecommendedNotes.value)
+  contentInput.value = `${cleanContent}\n\n${block}`.trim()
+  ragLinkConfirmVisible.value = false
+  saveText.value = '已追加关联区块，正在保存...'
+  await nextTick()
+  autoResizeEditorTextarea()
+  await saveCurrentNote()
+}
+
+function disposeGraphChart() {
+  if (graphChart) {
+    try {
+      graphChart.dispose()
+    } catch {
+      // ignore
+    }
+    graphChart = null
+  }
+}
+
+function closeGraph() {
+  graphVisible.value = false
+  disposeGraphChart()
+}
+
+function initGraphChart() {
+  if (!graphContainerRef.value) {
+    return
+  }
+  disposeGraphChart()
+  graphChart = echarts.init(graphContainerRef.value)
+
+  const nodeData = (graphNodes.value || []).map((n) => ({
+    id: n.note_id,
+    name: n.title,
+  }))
+
+  const linkData = (graphEdges.value || []).map((e) => ({
+    source: e.source_note_id,
+    target: e.target_note_id,
+  }))
+
+  const option = {
+    backgroundColor: 'transparent',
+    tooltip: {
+      formatter: (p) => {
+        if (p?.dataType === 'node') {
+          const title = p?.data?.name || ''
+          return `笔记：${title}`
+        }
+        return ''
+      },
+    },
+    series: [
+      {
+        type: 'graph',
+        layout: 'force',
+        roam: true,
+        draggable: true,
+        symbolSize: 26,
+        edgeSymbol: ['none', 'none'],
+        label: {
+          show: true,
+          color: '#e4e4e7',
+          formatter: '{b}',
+        },
+        force: {
+          repulsion: 220,
+          gravity: 0.15,
+          edgeLength: 120,
+        },
+        data: nodeData,
+        links: linkData,
+      },
+    ],
+  }
+
+  graphChart.setOption(option)
+
+  graphChart.off('click')
+  graphChart.on('click', (params) => {
+    if (params?.dataType !== 'node') {
+      return
+    }
+    const nodeId = params?.data?.id
+    if (!nodeId) {
+      return
+    }
+    closeGraph()
+    openNote(Number(nodeId))
+  })
+}
+
+async function openGraph() {
+  if (graphVisible.value) {
+    return
+  }
+
+  graphLoading.value = true
+  graphVisible.value = true
+  graphNodes.value = []
+  graphEdges.value = []
+
+  try {
+    const res = await apiFetch('/api/graph/links')
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`)
+    }
+    const data = await res.json().catch(() => ({}))
+    graphNodes.value = Array.isArray(data.nodes) ? data.nodes : []
+    graphEdges.value = Array.isArray(data.edges) ? data.edges : []
+  } catch (error) {
+    graphVisible.value = false
+    disposeGraphChart()
+
+    return
+  } finally {
+    graphLoading.value = false
+    await nextTick()
+    // 如果没有关系数据，模板只展示“暂无关系数据”，避免黑屏。
+    if (graphNodes.value.length === 0) {
+      return
+    }
+    initGraphChart()
   }
 }
 
@@ -1167,12 +1415,14 @@ async function handleEditorPreviewClick(event) {
   if (!target) {
     return
   }
-  const linkEl = target.closest('a[data-note-link]')
+  const linkEl = target.closest('a[data-note-link], a[href^="note://"]')
   if (!linkEl) {
     return
   }
   event.preventDefault()
-  const encodedTitle = linkEl.getAttribute('data-note-link') || ''
+  const encodedTitle =
+    linkEl.getAttribute('data-note-link') ||
+    (linkEl.getAttribute('href') || '').replace(/^note:\/\//, '')
   const decodedTitle = decodeURIComponent(encodedTitle).trim()
   const targetNote = notes.value.find((item) => String(item.title || '').trim() === decodedTitle)
   if (!targetNote) {
@@ -1195,14 +1445,17 @@ function autoResizeEditorTextarea() {
 watch(contentInput, async () => {
   await nextTick()
   autoResizeEditorTextarea()
+  await refreshEditorPreview()
 })
 
 watch(editorViewMode, async (mode) => {
   if (mode === 'preview') {
+    await refreshEditorPreview()
     return
   }
   await nextTick()
   autoResizeEditorTextarea()
+  await refreshEditorPreview()
 })
 
 onMounted(() => {
@@ -1215,6 +1468,7 @@ onMounted(() => {
     authStatus.value = '请先登录'
   }
   nextTick(() => autoResizeEditorTextarea())
+  nextTick(() => refreshEditorPreview())
 })
 
 onBeforeUnmount(() => {
@@ -1275,6 +1529,13 @@ onBeforeUnmount(() => {
             暂无笔记，点右上角“新建”
           </li>
         </ul>
+        <button
+          class="mt-4 w-full rounded bg-zinc-700 px-2 py-2 text-xs text-zinc-100 transition hover:bg-zinc-600 disabled:cursor-not-allowed disabled:opacity-50"
+          :disabled="notes.length === 0"
+          @click="openGraph"
+        >
+          关系图谱
+        </button>
       </aside>
 
       <div
@@ -1332,9 +1593,9 @@ onBeforeUnmount(() => {
           <div
             v-if="editorViewMode !== 'edit'"
             class="markdown-content min-h-[150px] flex-1 overflow-y-auto rounded border border-zinc-700 bg-zinc-900 p-3 text-sm"
-            v-html="renderMarkdown(contentInput, true)"
+            ref="editorPreviewRef"
             @click="handleEditorPreviewClick"
-          ></div>
+          />
         </div>
         <div class="mt-3 rounded border border-zinc-800 bg-zinc-950 p-2 text-xs">
           <div class="mb-2 text-zinc-400">双向链接（[[标题]]）</div>
@@ -1361,6 +1622,39 @@ onBeforeUnmount(() => {
               {{ item.title }}
             </button>
             <span v-if="incomingLinks.length === 0" class="text-zinc-600">暂无</span>
+          </div>
+        </div>
+        <div class="mt-3 flex gap-2">
+          <button
+            class="rounded bg-emerald-700 px-4 py-2 text-sm font-medium text-white disabled:cursor-not-allowed disabled:bg-zinc-700"
+            :disabled="ragRecommending || !activeNoteId"
+            @click="recommendRelatedNotes"
+          >
+            {{ ragRecommending ? '推荐中...' : '智能推荐相关文章' }}
+          </button>
+        </div>
+        <div class="mt-3 rounded border border-zinc-800 bg-zinc-950 p-2 text-xs">
+          <div class="mb-2 text-zinc-400">{{ ragRecommendText }}</div>
+          <div>
+            <button
+              v-for="item in ragRecommendedNotes"
+              :key="`rag-${item.note_id}`"
+              class="mr-1 mb-1 rounded bg-emerald-900/60 px-2 py-1 text-emerald-100 hover:bg-emerald-800"
+              @click="openNote(item.note_id)"
+            >
+              {{ item.title }}
+            </button>
+            <span v-if="ragRecommendedNotes.length === 0" class="text-zinc-600">暂无推荐</span>
+          </div>
+          <div
+            v-if="ragLinkConfirmVisible"
+            class="mt-2 rounded border border-emerald-800/60 bg-emerald-950/30 p-2 text-zinc-200"
+          >
+            <div class="mb-2">是否将以上文章用双向链接建立关联？</div>
+            <div class="flex gap-2">
+              <button class="rounded bg-emerald-700 px-2 py-1 text-white" @click="confirmBuildRagLinks">是</button>
+              <button class="rounded bg-zinc-700 px-2 py-1 text-white" @click="rejectBuildRagLinks">否</button>
+            </div>
           </div>
         </div>
         <div class="mt-3 flex gap-2">
@@ -1609,6 +1903,35 @@ onBeforeUnmount(() => {
           </button>
         </div>
       </section>
+    </div>
+    <div
+      v-if="graphVisible"
+      class="absolute inset-0 z-30 flex items-center justify-center bg-black/70 p-4"
+    >
+      <div class="relative h-[70vh] w-[85vw] max-w-[980px] rounded border border-zinc-800 bg-zinc-950 p-3 shadow-xl">
+        <div class="mb-2 flex items-center justify-between">
+          <div class="text-sm font-semibold text-zinc-200">关系图谱</div>
+          <button
+            class="rounded bg-zinc-800 px-2 py-1 text-xs text-zinc-100 hover:bg-zinc-700"
+            @click="closeGraph"
+          >
+            关闭
+          </button>
+        </div>
+        <div
+          v-if="graphLoading"
+          class="flex h-full items-center justify-center text-xs text-zinc-500"
+        >
+          加载中...
+        </div>
+        <div
+          v-else-if="graphNodes.length === 0"
+          class="flex h-full items-center justify-center text-xs text-zinc-500"
+        >
+          暂无关系数据（当前账号没有双向链接）
+        </div>
+        <div v-else ref="graphContainerRef" class="h-full w-full" />
+      </div>
     </div>
     <div
       v-if="!authToken"

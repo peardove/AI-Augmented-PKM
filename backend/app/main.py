@@ -6,6 +6,7 @@ import hmac
 import re
 import secrets
 import time
+import asyncio
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import AsyncGenerator
@@ -21,7 +22,8 @@ from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from openai import AsyncOpenAI
 from pydantic import BaseModel
-from sqlalchemy import delete, desc, func, select
+from sentence_transformers import SentenceTransformer
+from sqlalchemy import delete, desc, func, select, text
 
 from .db import (
     Note,
@@ -36,6 +38,7 @@ from .db import (
     ping_db,
 )
 from .pg_db import (
+    NoteEmbeddingChunk,
     check_pgvector_extension,
     create_pg_engine,
     create_pg_session_maker,
@@ -56,6 +59,23 @@ if pg_enabled():
     except Exception as exc:
         print(f"[WARN] PostgreSQL not ready, fallback to MySQL: {exc}")
 
+local_embedding_model = None
+local_embedding_model_error = ""
+LOCAL_EMBEDDING_MODEL_NAME = os.getenv("LOCAL_EMBEDDING_MODEL", "BAAI/bge-small-zh-v1.5").strip()
+
+
+def get_local_embedding_model() -> SentenceTransformer:
+    global local_embedding_model
+    global local_embedding_model_error
+    if local_embedding_model is None:
+        try:
+            local_embedding_model = SentenceTransformer(LOCAL_EMBEDDING_MODEL_NAME)
+            local_embedding_model_error = ""
+        except Exception as error:
+            local_embedding_model_error = str(error)
+            raise RuntimeError(local_embedding_model_error)
+    return local_embedding_model
+
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
@@ -67,6 +87,11 @@ async def lifespan(_: FastAPI):
             await init_pg_db(pg_engine)
         except Exception as exc:
             print(f"[WARN] PostgreSQL init failed, RAG disabled: {exc}")
+        try:
+            # 启动阶段预加载本地 embedding 模型，避免首次检索长时间等待。
+            await asyncio.to_thread(get_local_embedding_model)
+        except Exception as exc:
+            print(f"[WARN] Local embedding model preload failed: {exc}")
     yield
 
 
@@ -123,6 +148,14 @@ class NoteAugmentRequest(BaseModel):
     user_prompt: str = ""
     assistant_mode: str = "assist"
     scene_mode: str = "study"
+
+
+class RagRecommendRequest(BaseModel):
+    note_id: int
+    note_title: str = ""
+    note_content: str
+    similarity_threshold: float = 0.75
+    max_results: int = 3
 
 
 class ChatHistoryRequest(BaseModel):
@@ -531,6 +564,38 @@ async def get_note_links(note_id: int, current_user: User = Depends(get_current_
         return {"outgoing": outgoing, "incoming": incoming}
 
 
+@app.get("/api/graph/links")
+async def get_graph_links(current_user: User = Depends(get_current_user)):
+    """
+    返回关系图谱所需数据：nodes + edges。
+    - nodes：当前用户全部笔记
+    - edges：当前用户全部双向链接关系（note_links）
+    """
+    async with session_maker() as session:
+        notes_result = await session.execute(
+            select(Note.note_id, Note.title).where(Note.user_id == current_user.user_id)
+        )
+        note_rows = notes_result.all()
+        nodes = [{"note_id": int(row.note_id), "title": row.title} for row in note_rows]
+
+        note_id_set = {n["note_id"] for n in nodes}
+
+        edges_result = await session.execute(
+            select(NoteLink.source_note_id, NoteLink.target_note_id).where(NoteLink.user_id == current_user.user_id)
+        )
+        edge_rows = edges_result.all()
+        edges = [
+            {
+                "source_note_id": int(row.source_note_id),
+                "target_note_id": int(row.target_note_id),
+            }
+            for row in edge_rows
+            if int(row.source_note_id) in note_id_set and int(row.target_note_id) in note_id_set
+        ]
+
+        return {"nodes": nodes, "edges": edges}
+
+
 @app.get("/api/notes/{note_id}/chat-sessions")
 async def get_chat_sessions(note_id: int, current_user: User = Depends(get_current_user)):
     async with session_maker() as session:
@@ -801,6 +866,27 @@ def build_openai_client() -> AsyncOpenAI:
             detail="LLM_API_KEY 或 LLM_BASE_URL 未配置，请先检查 backend/.env",
         )
     return AsyncOpenAI(api_key=llm_api_key, base_url=llm_base_url)
+
+
+def vector_literal(values: list[float]) -> str:
+    return "[" + ",".join(f"{float(v):.8f}" for v in values) + "]"
+
+
+async def create_embedding(text_content: str) -> list[float]:
+    content = (text_content or "").strip()
+    if not content:
+        return []
+    # MVP：限制文本长度，避免 embedding 请求过大。
+    content = content[:8000]
+    model = get_local_embedding_model()
+    embedding = await asyncio.to_thread(
+        model.encode,
+        content,
+        normalize_embeddings=True,
+    )
+    if embedding is None:
+        return []
+    return [float(x) for x in embedding.tolist()]
 
 
 def sse_event(payload: dict) -> str:
@@ -1120,4 +1206,129 @@ async def augment_note(payload: NoteAugmentRequest, _: User = Depends(get_curren
         raise HTTPException(status_code=502, detail="生成补充失败：模型返回为空")
 
     return {"supplement_markdown": text}
+
+
+@app.post("/api/rag/recommend-related")
+async def rag_recommend_related(payload: RagRecommendRequest, current_user: User = Depends(get_current_user)):
+    if pg_engine is None or pg_session_maker is None:
+        raise HTTPException(status_code=400, detail="PostgreSQL 未启用，无法执行 RAG 检索")
+
+    has_vector = await check_pgvector_extension(pg_engine)
+    if not has_vector:
+        raise HTTPException(status_code=400, detail="pgvector 扩展未安装，无法执行 RAG 检索")
+
+    content = (payload.note_content or "").strip()
+    if not content:
+        return {
+            "related_notes": [],
+            "message": "当前笔记内容为空，无法推荐相关文章",
+        }
+
+    threshold = float(payload.similarity_threshold or 0.75)
+    threshold = min(max(threshold, 0.0), 1.0)
+    max_results = int(payload.max_results or 3)
+    max_results = min(max(max_results, 1), 3)
+
+    if local_embedding_model is None and local_embedding_model_error:
+        raise HTTPException(
+            status_code=502,
+            detail=(
+                "本地 embedding 模型加载失败，请先确保可下载 "
+                f"{LOCAL_EMBEDDING_MODEL_NAME}（或配置 HuggingFace 网络访问）后重试。"
+            ),
+        )
+
+    try:
+        embedding = await create_embedding(content)
+    except Exception as error:
+        raise HTTPException(status_code=502, detail=f"生成本地向量失败：{error}")
+    if not embedding:
+        return {"related_notes": [], "message": "未生成有效向量，暂时无法推荐"}
+
+    async with pg_session_maker() as pg_session:
+        await pg_session.execute(delete(NoteEmbeddingChunk).where(NoteEmbeddingChunk.note_id == payload.note_id))
+        pg_session.add(
+            NoteEmbeddingChunk(
+                note_id=payload.note_id,
+                chunk_index=0,
+                content=content[:1200],
+                embedding=embedding,
+            )
+        )
+        await pg_session.commit()
+
+        literal = vector_literal(embedding)
+        result = await pg_session.execute(
+            text(
+                """
+                SELECT note_id, (embedding <=> CAST(:query_vec AS vector)) AS distance
+                FROM note_embedding_chunks
+                WHERE note_id <> :current_note_id
+                  AND embedding IS NOT NULL
+                ORDER BY embedding <=> CAST(:query_vec AS vector)
+                LIMIT :candidate_limit
+                """
+            ),
+            {
+                "query_vec": literal,
+                "current_note_id": payload.note_id,
+                "candidate_limit": 50,
+            },
+        )
+        rows = result.fetchall()
+
+    candidate_scores: dict[int, float] = {}
+    for row in rows:
+        note_id = int(row.note_id)
+        distance = float(row.distance)
+        similarity = 1.0 - distance
+        if similarity < threshold:
+            continue
+        prev = candidate_scores.get(note_id)
+        if prev is None or similarity > prev:
+            candidate_scores[note_id] = similarity
+
+    if not candidate_scores:
+        return {
+            "related_notes": [],
+            "message": "您的想法很新颖，暂时没有相关的文章哦。",
+        }
+
+    ordered_ids = sorted(candidate_scores.keys(), key=lambda x: candidate_scores[x], reverse=True)
+
+    async with session_maker() as session:
+        notes_result = await session.execute(
+            select(Note.note_id, Note.title).where(
+                Note.user_id == current_user.user_id,
+                Note.note_id.in_(ordered_ids),
+            )
+        )
+        note_rows = notes_result.all()
+
+    title_map = {int(row.note_id): str(row.title) for row in note_rows}
+    related_notes: list[dict] = []
+    for note_id in ordered_ids:
+        title = title_map.get(note_id)
+        if not title:
+            continue
+        related_notes.append(
+            {
+                "note_id": note_id,
+                "title": title,
+                "similarity": round(candidate_scores[note_id], 4),
+            }
+        )
+        if len(related_notes) >= max_results:
+            break
+
+    if not related_notes:
+        return {
+            "related_notes": [],
+            "message": "您的想法很新颖，暂时没有相关的文章哦。",
+        }
+
+    return {
+        "related_notes": related_notes,
+        "message": f"AI小助手发现这篇文章和这 {len(related_notes)} 篇文章有关联哦~",
+    }
 
