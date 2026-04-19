@@ -19,6 +19,7 @@ const authStatus = ref('')
 const authError = ref('')
 const healthText = ref('检测中...')
 const dbText = ref('未检测')
+const folders = ref([])
 const notes = ref([])
 const outgoingLinks = ref([])
 const incomingLinks = ref([])
@@ -26,6 +27,17 @@ const editorTextareaRef = ref(null)
 const editorPreviewRef = ref(null)
 const vditorEditorRef = ref(null)
 const activeNoteId = ref(null)
+const noteFolderId = ref(null)
+const draggingNoteId = ref(null)
+const dragOverFolderId = ref(null)
+const dragOverNoteId = ref(null)
+const folderContextMenu = ref({
+  visible: false,
+  x: 0,
+  y: 0,
+  folderId: null,
+  folderName: '',
+})
 const titleInput = ref('')
 const contentInput = ref('')
 const saveText = ref('未保存')
@@ -338,6 +350,7 @@ async function submitAuth() {
     authNickname.value = ''
     userMenuOpen.value = false
     authStatus.value = authMode.value === 'register' ? '注册并登录成功' : '登录成功'
+    await loadFolders()
     await loadNotes()
   } catch (error) {
     authError.value = `认证失败：${error.message}`
@@ -347,8 +360,10 @@ async function submitAuth() {
 function logout() {
   authToken.value = ''
   authUser.value = null
+  folders.value = []
   notes.value = []
   activeNoteId.value = null
+  noteFolderId.value = null
   titleInput.value = ''
   contentInput.value = ''
   chatSessions.value = []
@@ -460,6 +475,20 @@ function toggleAuthMode() {
   authError.value = ''
 }
 
+function closeFolderContextMenu() {
+  folderContextMenu.value.visible = false
+}
+
+function openFolderContextMenu(event, folder) {
+  folderContextMenu.value = {
+    visible: true,
+    x: event.clientX,
+    y: event.clientY,
+    folderId: folder.folder_id,
+    folderName: folder.folder_name || '',
+  }
+}
+
 async function checkDb() {
   dbText.value = '检测中...'
   try {
@@ -471,6 +500,167 @@ async function checkDb() {
     dbText.value = data.ok ? '数据库连接正常' : '数据库返回异常'
   } catch (error) {
     dbText.value = `数据库不可用：${error.message}`
+  }
+}
+
+async function loadFolders() {
+  try {
+    const res = await apiFetch('/api/folders')
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`)
+    }
+    folders.value = await res.json()
+  } catch {
+    folders.value = []
+  }
+}
+
+function notesInFolder(folderId) {
+  return notes.value.filter((item) => Number(item.folder_id || 0) === Number(folderId))
+}
+
+function uncategorizedNotes() {
+  return notes.value.filter((item) => item.folder_id == null)
+}
+
+async function createFolder() {
+  if (!authUser.value) {
+    return
+  }
+  const rawName = window.prompt('请输入文件夹名称')
+  if (rawName === null) {
+    return
+  }
+  const folderName = rawName.trim()
+  if (!folderName) {
+    return
+  }
+  try {
+    const res = await apiFetch('/api/folders', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ folder_name: folderName }),
+    })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) {
+      throw new Error(data.detail || `HTTP ${res.status}`)
+    }
+    await loadFolders()
+    saveText.value = `已创建文件夹：${data.folder_name || folderName}`
+  } catch (error) {
+    saveText.value = `创建文件夹失败：${error.message}`
+  }
+}
+
+async function renameFolder(folder) {
+  const rawName = window.prompt('请输入新的文件夹名称', folder.folder_name || '')
+  if (rawName === null) {
+    return
+  }
+  const folderName = rawName.trim()
+  if (!folderName) {
+    return
+  }
+  try {
+    const res = await apiFetch(`/api/folders/${folder.folder_id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ folder_name: folderName }),
+    })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) {
+      throw new Error(data.detail || `HTTP ${res.status}`)
+    }
+    await loadFolders()
+    saveText.value = `已重命名文件夹：${data.folder_name || folderName}`
+  } catch (error) {
+    saveText.value = `重命名文件夹失败：${error.message}`
+  }
+}
+
+async function deleteFolder(folder) {
+  const ok = window.confirm(`确认删除文件夹「${folder.folder_name}」吗？文件夹内笔记将转为未分类。`)
+  if (!ok) {
+    return
+  }
+  try {
+    const res = await apiFetch(`/api/folders/${folder.folder_id}`, { method: 'DELETE' })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) {
+      throw new Error(data.detail || `HTTP ${res.status}`)
+    }
+    if (Number(noteFolderId.value || 0) === Number(folder.folder_id)) {
+      noteFolderId.value = null
+    }
+    await loadFolders()
+    await loadNotes()
+    saveText.value = '文件夹删除成功'
+  } catch (error) {
+    saveText.value = `删除文件夹失败：${error.message}`
+  }
+}
+
+function handleNoteDragStart(note, event) {
+  draggingNoteId.value = note.note_id
+  if (event?.dataTransfer) {
+    event.dataTransfer.effectAllowed = 'move'
+    event.dataTransfer.setData('text/plain', String(note.note_id))
+  }
+}
+
+function handleNoteDragEnd() {
+  draggingNoteId.value = null
+  dragOverFolderId.value = null
+  dragOverNoteId.value = null
+}
+
+function markDragOverFolder(folderId) {
+  if (!draggingNoteId.value) {
+    return
+  }
+  dragOverFolderId.value = folderId
+  dragOverNoteId.value = null
+}
+
+function markDragOverNote(folderId, noteId) {
+  if (!draggingNoteId.value) {
+    return
+  }
+  dragOverFolderId.value = folderId
+  dragOverNoteId.value = noteId
+}
+
+async function reorderNoteTo(targetFolderId, beforeNoteId = null) {
+  if (!draggingNoteId.value) {
+    return
+  }
+  const movingId = draggingNoteId.value
+  draggingNoteId.value = null
+  dragOverFolderId.value = null
+  dragOverNoteId.value = null
+  try {
+    const res = await apiFetch('/api/notes/reorder', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        note_id: movingId,
+        target_folder_id: targetFolderId,
+        before_note_id: beforeNoteId,
+      }),
+    })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) {
+      throw new Error(data.detail || `HTTP ${res.status}`)
+    }
+    await loadNotes()
+    if (activeNoteId.value) {
+      const activeExists = notes.value.some((item) => item.note_id === activeNoteId.value)
+      if (!activeExists) {
+        activeNoteId.value = null
+      }
+    }
+  } catch (error) {
+    saveText.value = `拖拽排序失败：${error.message}`
   }
 }
 
@@ -500,6 +690,7 @@ async function openNote(noteId) {
     }
     const note = await res.json()
     activeNoteId.value = note.note_id
+    noteFolderId.value = note.folder_id ?? null
     titleInput.value = note.title
     contentInput.value = note.content_md
     saveText.value = '已加载'
@@ -515,8 +706,9 @@ async function openNote(noteId) {
   }
 }
 
-async function createNote() {
+async function createNote(targetFolderId = undefined) {
   try {
+    const folderId = targetFolderId !== undefined ? targetFolderId : noteFolderId.value
     const res = await apiFetch('/api/notes', {
       method: 'POST',
       headers: {
@@ -525,6 +717,7 @@ async function createNote() {
       body: JSON.stringify({
         title: '未命名笔记',
         content_md: '',
+        folder_id: folderId || null,
       }),
     })
     if (!res.ok) {
@@ -543,6 +736,15 @@ async function createNote() {
   }
 }
 
+async function createNoteInFolderByContext() {
+  if (!folderContextMenu.value.folderId) {
+    return
+  }
+  const folderId = folderContextMenu.value.folderId
+  closeFolderContextMenu()
+  await createNote(folderId)
+}
+
 async function saveCurrentNote() {
   if (!activeNoteId.value) {
     saveText.value = '请先新建或选择一篇笔记'
@@ -559,6 +761,7 @@ async function saveCurrentNote() {
       body: JSON.stringify({
         title: titleInput.value,
         content_md: contentInput.value,
+        folder_id: noteFolderId.value || null,
       }),
     })
     if (!res.ok) {
@@ -586,6 +789,7 @@ async function deleteCurrentNote() {
       throw new Error(`HTTP ${res.status}`)
     }
     activeNoteId.value = null
+    noteFolderId.value = null
     titleInput.value = ''
     contentInput.value = ''
     outgoingLinks.value = []
@@ -1622,10 +1826,12 @@ watch(
 
 onMounted(() => {
   applyThemeToDocument()
+  window.addEventListener('click', closeFolderContextMenu)
   checkHealth()
   checkDb()
   if (authToken.value) {
     loadCurrentUser()
+    loadFolders()
     loadNotes()
   } else {
     authStatus.value = '请先登录'
@@ -1636,6 +1842,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  window.removeEventListener('click', closeFolderContextMenu)
   endResize()
   destroyVditorEditor()
   disposeGraphChart()
@@ -1706,35 +1913,153 @@ onBeforeUnmount(() => {
       </div>
     </div>
     <div class="flex min-h-0 flex-1 min-w-0 overflow-hidden">
-      <aside class="shrink-0 overflow-y-auto border-r border-zinc-800 p-4" :style="{ width: `${leftPaneWidth}px` }">
+      <aside
+        class="relative shrink-0 overflow-y-auto border-r p-4"
+        :class="uiTheme === 'dark' ? 'border-zinc-800 bg-zinc-900/40' : 'border-zinc-300 bg-zinc-50'"
+        :style="{ width: `${leftPaneWidth}px` }"
+      >
         <div class="mb-4 flex items-center justify-between">
           <h2 class="text-lg font-semibold">文件目录</h2>
-          <button class="rounded bg-emerald-600 px-2 py-1 text-xs text-white" @click="createNote">
-            新建
-          </button>
+          <div class="flex items-center gap-1">
+            <button class="rounded bg-cyan-600 px-2 py-1 text-xs text-white" @click="createFolder">
+              新文件夹
+            </button>
+            <button class="rounded bg-emerald-600 px-2 py-1 text-xs text-white" @click="createNote">
+              新建
+            </button>
+          </div>
         </div>
-        <ul class="space-y-2 text-sm" :class="uiTheme === 'dark' ? 'text-zinc-300' : 'text-zinc-800'">
-          <li
-            v-for="note in notes"
-            :key="note.note_id"
-            class="cursor-pointer rounded p-2 transition"
+
+        <div class="space-y-3 text-sm" :class="uiTheme === 'dark' ? 'text-zinc-300' : 'text-zinc-800'">
+          <div
+            v-for="folder in folders"
+            :key="folder.folder_id"
+            class="rounded border p-2"
             :class="
-              activeNoteId === note.note_id
-                ? 'bg-indigo-600 text-white'
+              dragOverFolderId === folder.folder_id
+                ? uiTheme === 'dark'
+                  ? 'border-indigo-500 bg-zinc-900/80 ring-1 ring-indigo-500/40'
+                  : 'border-indigo-400 bg-indigo-50 ring-1 ring-indigo-300/60'
                 : uiTheme === 'dark'
-                  ? 'bg-zinc-900 hover:bg-zinc-800'
-                  : 'border border-zinc-300 bg-white text-zinc-900 hover:bg-zinc-100'
+                  ? 'border-zinc-700 bg-zinc-900/70'
+                  : 'border-zinc-300 bg-white'
             "
-            :title="note.title"
-            @click="openNote(note.note_id)"
+            @contextmenu.prevent="openFolderContextMenu($event, folder)"
+            @dragover.prevent="markDragOverFolder(folder.folder_id)"
+            @drop="reorderNoteTo(folder.folder_id, null)"
           >
-            <span class="block truncate whitespace-nowrap">{{ note.title }}</span>
-          </li>
-          <li v-if="loadingNotes" class="text-xs text-zinc-500">加载列表中...</li>
-          <li v-if="!loadingNotes && notes.length === 0" class="text-xs text-zinc-500">
+            <div class="mb-2 flex items-center justify-between gap-2">
+              <div class="truncate font-semibold" :title="folder.folder_name">📁 {{ folder.folder_name }}</div>
+              <div class="flex shrink-0 items-center gap-1">
+                <button
+                  class="rounded px-2 py-0.5 text-[10px]"
+                  :class="uiTheme === 'dark' ? 'bg-zinc-800 text-zinc-200 hover:bg-zinc-700' : 'bg-zinc-200 text-zinc-700 hover:bg-zinc-300'"
+                  @click="renameFolder(folder)"
+                >
+                  改名
+                </button>
+                <button
+                  class="rounded px-2 py-0.5 text-[10px] text-white"
+                  :class="uiTheme === 'dark' ? 'bg-rose-700 hover:bg-rose-600' : 'bg-rose-500 hover:bg-rose-400'"
+                  @click="deleteFolder(folder)"
+                >
+                  删除
+                </button>
+              </div>
+            </div>
+            <ul class="space-y-1">
+              <li
+                v-for="note in notesInFolder(folder.folder_id)"
+                :key="note.note_id"
+                class="cursor-pointer rounded-lg px-3 py-2 transition-colors duration-150"
+                :class="
+                  activeNoteId === note.note_id
+                    ? 'bg-indigo-600 text-white shadow-sm'
+                    : dragOverNoteId === note.note_id
+                      ? uiTheme === 'dark'
+                        ? 'border border-indigo-500 bg-zinc-800 text-zinc-100 shadow-sm'
+                        : 'border border-indigo-400 bg-indigo-50 text-zinc-900 shadow-sm'
+                    : uiTheme === 'dark'
+                      ? 'bg-zinc-900/70 text-zinc-300 hover:bg-zinc-800'
+                      : 'border border-zinc-300 bg-white text-zinc-900 hover:bg-zinc-100'
+                "
+                :title="note.title"
+                @click="openNote(note.note_id)"
+                draggable="true"
+                @dragstart="handleNoteDragStart(note, $event)"
+                @dragend="handleNoteDragEnd"
+                @dragover.prevent="markDragOverNote(folder.folder_id, note.note_id)"
+                @drop="reorderNoteTo(folder.folder_id, note.note_id)"
+              >
+                <div
+                  v-if="dragOverNoteId === note.note_id"
+                  class="mb-1 h-0.5 rounded-full"
+                  :class="uiTheme === 'dark' ? 'bg-indigo-400' : 'bg-indigo-500'"
+                ></div>
+                <span class="block truncate whitespace-nowrap">{{ note.title }}</span>
+              </li>
+              <li v-if="notesInFolder(folder.folder_id).length === 0" class="px-1 text-xs text-zinc-500">（空文件夹）</li>
+            </ul>
+          </div>
+
+          <div
+            class="rounded border p-2"
+            :class="
+              draggingNoteId && dragOverFolderId === null
+                ? uiTheme === 'dark'
+                  ? 'border-indigo-500 bg-zinc-900/70 ring-1 ring-indigo-500/40'
+                  : 'border-indigo-400 bg-indigo-50 ring-1 ring-indigo-300/60'
+                : uiTheme === 'dark'
+                  ? 'border-zinc-700 bg-zinc-900/60'
+                  : 'border-zinc-300 bg-white'
+            "
+            @dragover.prevent="markDragOverFolder(null)"
+            @drop="reorderNoteTo(null, null)"
+          >
+            <div class="mb-2 font-semibold">🗂️ 未分类</div>
+            <ul class="space-y-1">
+              <li
+                v-for="note in uncategorizedNotes()"
+                :key="note.note_id"
+                class="cursor-pointer rounded-lg px-3 py-2 transition-colors duration-150"
+                :class="
+                  activeNoteId === note.note_id
+                    ? 'bg-indigo-600 text-white shadow-sm'
+                    : dragOverNoteId === note.note_id
+                      ? uiTheme === 'dark'
+                        ? 'border border-indigo-500 bg-zinc-800 text-zinc-100 shadow-sm'
+                        : 'border border-indigo-400 bg-indigo-50 text-zinc-900 shadow-sm'
+                    : uiTheme === 'dark'
+                      ? 'bg-zinc-900/70 text-zinc-300 hover:bg-zinc-800'
+                      : 'border border-zinc-300 bg-white text-zinc-900 hover:bg-zinc-100'
+                "
+                :title="note.title"
+                @click="openNote(note.note_id)"
+                draggable="true"
+                @dragstart="handleNoteDragStart(note, $event)"
+                @dragend="handleNoteDragEnd"
+                @dragover.prevent="markDragOverNote(null, note.note_id)"
+                @drop="reorderNoteTo(null, note.note_id)"
+              >
+                <div
+                  v-if="dragOverNoteId === note.note_id"
+                  class="mb-1 h-0.5 rounded-full"
+                  :class="uiTheme === 'dark' ? 'bg-indigo-400' : 'bg-indigo-500'"
+                ></div>
+                <span class="block truncate whitespace-nowrap">{{ note.title }}</span>
+              </li>
+              <li v-if="uncategorizedNotes().length === 0" class="px-1 text-xs text-zinc-500">暂无未分类笔记</li>
+            </ul>
+          </div>
+        </div>
+
+        <div class="mt-2">
+          <div v-if="loadingNotes" class="text-xs text-zinc-500">加载列表中...</div>
+          <div v-if="!loadingNotes && notes.length === 0" class="text-xs text-zinc-500">
             暂无笔记，点右上角“新建”
-          </li>
-        </ul>
+          </div>
+        </div>
+
         <button
           class="mt-4 w-full rounded px-2 py-2 text-xs transition disabled:cursor-not-allowed disabled:opacity-50"
           :class="
@@ -1747,6 +2072,23 @@ onBeforeUnmount(() => {
         >
           关系图谱
         </button>
+
+        <div
+          v-if="folderContextMenu.visible"
+          class="fixed z-40 w-40 rounded border p-1 shadow-lg"
+          :class="uiTheme === 'dark' ? 'border-zinc-700 bg-zinc-900 text-zinc-100' : 'border-zinc-300 bg-white text-zinc-900'"
+          :style="{ left: `${folderContextMenu.x}px`, top: `${folderContextMenu.y}px` }"
+          @click.stop
+        >
+          <div class="px-2 py-1 text-[11px] opacity-70">📁 {{ folderContextMenu.folderName }}</div>
+          <button
+            class="mt-1 w-full rounded px-2 py-1 text-left text-xs"
+            :class="uiTheme === 'dark' ? 'hover:bg-zinc-800' : 'hover:bg-zinc-100'"
+            @click="createNoteInFolderByContext"
+          >
+            在此新建笔记
+          </button>
+        </div>
       </aside>
 
       <div
@@ -1755,17 +2097,34 @@ onBeforeUnmount(() => {
         @dblclick="resetPaneWidth('left')"
       ></div>
 
-      <main class="min-w-0 flex-1 overflow-y-auto border-r border-zinc-800 p-4" :class="uiTheme === 'dark' ? '' : 'border-zinc-300'">
+      <main
+        class="min-w-0 flex-1 overflow-y-auto border-r p-4"
+        :class="uiTheme === 'dark' ? 'border-zinc-800 bg-zinc-950/40' : 'border-zinc-300 bg-zinc-50/70'"
+      >
         <div class="mb-3 flex items-center gap-2">
           <h2 class="text-lg font-semibold">编辑器（Layer 2）</h2>
           <span class="text-xs text-zinc-400">{{ saveText }}</span>
         </div>
         <input
           v-model="titleInput"
-          class="mb-3 w-full rounded border p-2 text-sm outline-none"
-          :class="uiTheme === 'dark' ? 'border-zinc-700 bg-zinc-900 text-zinc-100' : 'border-zinc-300 bg-white text-zinc-900'"
+          class="mb-4 w-full border-b bg-transparent pb-2 text-2xl font-semibold outline-none transition-colors"
+          :class="uiTheme === 'dark' ? 'border-zinc-700 text-zinc-100 placeholder-zinc-500 focus:border-indigo-500' : 'border-zinc-300 text-zinc-900 placeholder-zinc-400 focus:border-indigo-500'"
           placeholder="笔记标题"
         />
+        <div class="mb-2 flex items-center gap-2 text-xs">
+          <span :class="uiTheme === 'dark' ? 'text-zinc-400' : 'text-zinc-700'">所属文件夹：</span>
+          <select
+            v-model="noteFolderId"
+            class="rounded border px-2 py-1 outline-none"
+            :class="uiTheme === 'dark' ? 'border-zinc-700 bg-zinc-900 text-zinc-100' : 'border-zinc-300 bg-white text-zinc-900'"
+          >
+            <option :value="null">未分类</option>
+            <option v-for="folder in folders" :key="folder.folder_id" :value="folder.folder_id">
+              {{ folder.folder_name }}
+            </option>
+          </select>
+          <button class="rounded bg-cyan-600 px-2 py-1 text-white" @click="createFolder">+ 新文件夹</button>
+        </div>
         <div class="mb-2 flex items-center gap-2 text-xs text-zinc-400">
           <span>显示模式：</span>
           <button
@@ -1797,12 +2156,12 @@ onBeforeUnmount(() => {
           <div
             v-if="editorViewMode !== 'preview'"
             ref="vditorEditorRef"
-            class="editor-host min-h-[150px] w-full flex-1 overflow-hidden rounded border text-sm"
+            class="editor-host min-h-[150px] w-full flex-1 overflow-hidden rounded-xl border text-sm shadow-sm"
             :class="uiTheme === 'dark' ? 'border-zinc-700 bg-zinc-900' : 'border-zinc-300 bg-white'"
           ></div>
           <div
             v-if="editorViewMode !== 'edit'"
-            class="markdown-content min-h-[150px] flex-1 overflow-y-auto rounded border p-3 text-sm"
+            class="markdown-content min-h-[150px] flex-1 overflow-y-auto rounded-xl border p-3 text-sm shadow-sm"
             :class="uiTheme === 'dark' ? 'border-zinc-700 bg-zinc-900 text-zinc-100' : 'border-zinc-300 bg-white text-zinc-900'"
             ref="editorPreviewRef"
             @click="handleEditorPreviewClick"
@@ -1913,7 +2272,7 @@ onBeforeUnmount(() => {
 
       <section
         class="min-w-0 shrink-0 overflow-y-auto p-4"
-        :class="uiTheme === 'dark' ? '' : 'bg-zinc-100 text-zinc-900'"
+        :class="uiTheme === 'dark' ? 'bg-zinc-950/30 text-zinc-100' : 'bg-zinc-100 text-zinc-900'"
         :style="{ width: `${rightPaneWidth}px` }"
       >
         <div class="mb-4 flex items-center justify-between">
@@ -1995,7 +2354,7 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
-          <div class="mb-2 text-xs text-zinc-400">聊天区域（真实流式回复）</div>
+          <div class="mb-2 text-xs" :class="uiTheme === 'dark' ? 'text-zinc-400' : 'text-zinc-700'">聊天区域（真实流式回复）</div>
           <div
             class="mb-2 rounded border p-2 text-xs"
             :class="uiTheme === 'dark' ? 'border-zinc-800 bg-zinc-900' : 'border-zinc-300 bg-white text-zinc-900'"
@@ -2014,14 +2373,14 @@ onBeforeUnmount(() => {
             <div v-if="proofreadExpanded" class="space-y-2">
               <div class="flex items-center gap-2">
                 <button
-                  class="rounded bg-violet-600 px-2 py-1 text-white disabled:cursor-not-allowed disabled:bg-zinc-700"
+                  class="rounded-full bg-violet-600 px-3 py-1 text-[11px] text-white disabled:cursor-not-allowed disabled:bg-zinc-700"
                   :disabled="proofreading || augmentingNote"
                   @click="runTypoProofread"
                 >
                   {{ proofreading ? '校对中...' : '错别字校对' }}
                 </button>
                 <button
-                  class="rounded px-2 py-1"
+                  class="rounded-full px-3 py-1 text-[11px]"
                   :class="uiTheme === 'dark' ? 'bg-zinc-700 text-zinc-300' : 'bg-zinc-500 text-white'"
                   :disabled="proofreading || augmentingNote"
                   @click="runGrammarProofread"
@@ -2130,7 +2489,7 @@ onBeforeUnmount(() => {
             <div class="mb-2 flex items-center gap-2">
               <span :class="uiTheme === 'dark' ? 'text-zinc-500' : 'text-zinc-700'">功能模式：</span>
               <button
-                class="rounded px-2 py-1"
+                class="rounded-full px-3 py-1 text-[11px]"
                 :class="
                   assistantMode === 'dialogue'
                     ? 'bg-indigo-600 text-white'
@@ -2144,7 +2503,7 @@ onBeforeUnmount(() => {
               </button>
               <div class="relative inline-flex items-center">
                 <button
-                  class="rounded px-2 py-1"
+                  class="rounded-full px-3 py-1 text-[11px]"
                   :class="
                     assistantMode === 'assist'
                       ? 'bg-indigo-600 text-white'
@@ -2168,7 +2527,7 @@ onBeforeUnmount(() => {
             <div class="mb-1 flex items-center gap-2">
               <span :class="uiTheme === 'dark' ? 'text-zinc-500' : 'text-zinc-700'">场景模式：</span>
               <button
-                class="rounded px-2 py-1"
+                class="rounded-full px-3 py-1 text-[11px]"
                 :class="
                   sceneMode === 'study'
                     ? 'bg-emerald-600 text-white'
@@ -2181,7 +2540,7 @@ onBeforeUnmount(() => {
                 学习模式
               </button>
               <button
-                class="rounded px-2 py-1"
+                class="rounded-full px-3 py-1 text-[11px]"
                 :class="
                   sceneMode === 'diary'
                     ? 'bg-emerald-600 text-white'
@@ -2204,13 +2563,13 @@ onBeforeUnmount(() => {
             <div
               v-for="(msg, idx) in chatMessages"
               :key="idx"
-              class="rounded px-2 py-1 text-xs leading-5"
+              class="max-w-[88%] rounded-xl px-3 py-2 text-xs leading-5 shadow-sm"
               :class="
                 msg.role === 'user'
-                  ? 'bg-indigo-600 text-white'
+                  ? 'ml-auto bg-indigo-600 text-white'
                   : uiTheme === 'dark'
-                    ? 'bg-zinc-800 text-zinc-100'
-                    : 'border border-zinc-300 bg-white text-zinc-900'
+                    ? 'mr-auto bg-zinc-800 text-zinc-100'
+                    : 'mr-auto border border-zinc-300 bg-white text-zinc-900'
               "
             >
               <span class="mr-1 font-semibold">{{ msg.role === 'user' ? '你' : 'AI' }}:</span>
@@ -2347,6 +2706,16 @@ onBeforeUnmount(() => {
   border-radius: 0.4rem;
   background: rgb(24 24 27);
   padding: 0.6rem;
+}
+
+:global(html[data-theme='light']) :deep(.markdown-content pre) {
+  background: #f8fafc !important;
+  color: #111827 !important;
+}
+
+:global(html[data-theme='light']) :deep(.markdown-content code) {
+  background: #e5e7eb !important;
+  color: #111827 !important;
 }
 
 .chat-markdown:deep(p:first-child) {

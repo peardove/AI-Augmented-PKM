@@ -1,5 +1,7 @@
 import os
 
+from typing import Optional
+
 from sqlalchemy import DateTime, ForeignKey, String, Text, func, select, text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -23,6 +25,19 @@ class User(Base):
     password_hash: Mapped[str] = mapped_column(String(255), default="")
     created_at: Mapped[str] = mapped_column(DateTime, server_default=func.now())
     notes: Mapped[list["Note"]] = relationship(back_populates="user")
+    folders: Mapped[list["NoteFolder"]] = relationship(back_populates="user")
+
+
+class NoteFolder(Base):
+    __tablename__ = "note_folders"
+
+    folder_id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.user_id"), index=True)
+    folder_name: Mapped[str] = mapped_column(String(120))
+    created_at: Mapped[str] = mapped_column(DateTime, server_default=func.now())
+
+    user: Mapped["User"] = relationship(back_populates="folders")
+    notes: Mapped[list["Note"]] = relationship(back_populates="folder")
 
 
 class Note(Base):
@@ -30,6 +45,8 @@ class Note(Base):
 
     note_id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.user_id"), index=True)
+    folder_id: Mapped[Optional[int]] = mapped_column(ForeignKey("note_folders.folder_id"), index=True, nullable=True)
+    note_order: Mapped[int] = mapped_column(default=0, index=True)
     title: Mapped[str] = mapped_column(String(255))
     content_md: Mapped[str] = mapped_column(Text, default="")
     ai_chat_history: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
@@ -39,6 +56,7 @@ class Note(Base):
         onupdate=func.now(),
     )
     user: Mapped["User"] = relationship(back_populates="notes")
+    folder: Mapped[Optional["NoteFolder"]] = relationship(back_populates="notes")
     chat_sessions: Mapped[list["NoteChatSession"]] = relationship(
         back_populates="note",
         cascade="all, delete-orphan",
@@ -133,6 +151,28 @@ async def init_db(engine: AsyncEngine) -> None:
             await conn.execute(text("ALTER TABLE users ADD COLUMN nickname VARCHAR(100) NULL"))
             await conn.execute(text("UPDATE users SET nickname='' WHERE nickname IS NULL"))
             await conn.execute(text("ALTER TABLE users MODIFY nickname VARCHAR(100) NOT NULL"))
+
+    # 兼容已存在旧表：如果 notes 里还没有 folder_id 字段，则自动补齐。
+    async with engine.begin() as conn:
+        result = await conn.execute(text("SHOW COLUMNS FROM notes LIKE 'folder_id'"))
+        column = result.first()
+        if column is None:
+            await conn.execute(text("ALTER TABLE notes ADD COLUMN folder_id BIGINT NULL"))
+            try:
+                await conn.execute(text("CREATE INDEX idx_notes_folder_id ON notes(folder_id)"))
+            except Exception:
+                pass
+
+    # 兼容已存在旧表：如果 notes 里还没有 note_order 字段，则自动补齐。
+    async with engine.begin() as conn:
+        result = await conn.execute(text("SHOW COLUMNS FROM notes LIKE 'note_order'"))
+        column = result.first()
+        if column is None:
+            await conn.execute(text("ALTER TABLE notes ADD COLUMN note_order INT NOT NULL DEFAULT 0"))
+            try:
+                await conn.execute(text("CREATE INDEX idx_notes_note_order ON notes(note_order)"))
+            except Exception:
+                pass
 
 
 async def ensure_default_user(session: AsyncSession) -> None:

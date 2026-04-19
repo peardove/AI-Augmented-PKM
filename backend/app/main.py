@@ -27,6 +27,7 @@ from sqlalchemy import delete, desc, func, select, text
 
 from .db import (
     Note,
+    NoteFolder,
     NoteLink,
     NoteChatMessage,
     NoteChatSession,
@@ -138,11 +139,19 @@ TOKEN_EXPIRE_SECONDS = int(os.getenv("TOKEN_EXPIRE_SECONDS", "1209600"))
 class NoteCreateRequest(BaseModel):
     title: str = "鏈懡鍚嶇瑪璁?"
     content_md: str = ""
+    folder_id: int | None = None
 
 
 class NoteUpdateRequest(BaseModel):
     title: str
     content_md: str
+    folder_id: int | None = None
+
+
+class NoteReorderRequest(BaseModel):
+    note_id: int
+    target_folder_id: int | None = None
+    before_note_id: int | None = None
 
 
 class ChatMessage(BaseModel):
@@ -202,6 +211,14 @@ class ChatSessionRenameRequest(BaseModel):
 class ChatSessionAutoTitleRequest(BaseModel):
     messages: list[ChatMessage]
     force: bool = False
+
+
+class NoteFolderCreateRequest(BaseModel):
+    folder_name: str
+
+
+class NoteFolderRenameRequest(BaseModel):
+    folder_name: str
 
 
 class AuthRegisterRequest(BaseModel):
@@ -273,6 +290,30 @@ async def sync_note_links(session, note_id: int, user_id: int, content_md: str) 
                 target_note_id=target_id,
             )
         )
+
+
+async def next_note_order(session, user_id: int, folder_id: int | None) -> int:
+    query = select(func.max(Note.note_order)).where(Note.user_id == user_id)
+    if folder_id is None:
+        query = query.where(Note.folder_id.is_(None))
+    else:
+        query = query.where(Note.folder_id == folder_id)
+    result = await session.execute(query)
+    max_order = result.scalar_one_or_none()
+    return int(max_order or 0) + 10
+
+
+async def normalize_folder_note_order(session, user_id: int, folder_id: int | None) -> None:
+    query = select(Note).where(Note.user_id == user_id)
+    if folder_id is None:
+        query = query.where(Note.folder_id.is_(None))
+    else:
+        query = query.where(Note.folder_id == folder_id)
+    query = query.order_by(Note.note_order.asc(), Note.updated_at.desc(), Note.note_id.asc())
+    result = await session.execute(query)
+    notes = result.scalars().all()
+    for index, note in enumerate(notes):
+        note.note_order = (index + 1) * 10
 
 
 def validate_username(username: str) -> None:
@@ -490,17 +531,116 @@ async def pg_ping():
     return {"ok": True, "db": "postgresql", "enabled": True, "pgvector": has_vector}
 
 
+@app.get("/api/folders")
+async def get_folders(current_user: User = Depends(get_current_user)):
+    async with session_maker() as session:
+        result = await session.execute(
+            select(NoteFolder)
+            .where(NoteFolder.user_id == current_user.user_id)
+            .order_by(NoteFolder.created_at.asc(), NoteFolder.folder_id.asc())
+        )
+        folders = result.scalars().all()
+        return [
+            {
+                "folder_id": folder.folder_id,
+                "folder_name": folder.folder_name,
+                "created_at": folder.created_at.isoformat() if folder.created_at else None,
+            }
+            for folder in folders
+        ]
+
+
+@app.post("/api/folders")
+async def create_folder(payload: NoteFolderCreateRequest, current_user: User = Depends(get_current_user)):
+    folder_name = payload.folder_name.strip() or "未命名文件夹"
+    if len(folder_name) > 60:
+        raise HTTPException(status_code=400, detail="文件夹名称最多 60 个字符")
+    async with session_maker() as session:
+        folder = NoteFolder(
+            user_id=current_user.user_id,
+            folder_name=folder_name,
+        )
+        session.add(folder)
+        await session.commit()
+        await session.refresh(folder)
+        return {
+            "folder_id": folder.folder_id,
+            "folder_name": folder.folder_name,
+            "created_at": folder.created_at.isoformat() if folder.created_at else None,
+        }
+
+
+@app.put("/api/folders/{folder_id}")
+async def rename_folder(
+    folder_id: int,
+    payload: NoteFolderRenameRequest,
+    current_user: User = Depends(get_current_user),
+):
+    folder_name = payload.folder_name.strip() or "未命名文件夹"
+    if len(folder_name) > 60:
+        raise HTTPException(status_code=400, detail="文件夹名称最多 60 个字符")
+    async with session_maker() as session:
+        result = await session.execute(
+            select(NoteFolder).where(
+                NoteFolder.folder_id == folder_id,
+                NoteFolder.user_id == current_user.user_id,
+            )
+        )
+        folder = result.scalar_one_or_none()
+        if folder is None:
+            raise HTTPException(status_code=404, detail="文件夹不存在")
+        folder.folder_name = folder_name
+        await session.commit()
+        await session.refresh(folder)
+        return {
+            "folder_id": folder.folder_id,
+            "folder_name": folder.folder_name,
+            "created_at": folder.created_at.isoformat() if folder.created_at else None,
+        }
+
+
+@app.delete("/api/folders/{folder_id}")
+async def delete_folder(folder_id: int, current_user: User = Depends(get_current_user)):
+    async with session_maker() as session:
+        result = await session.execute(
+            select(NoteFolder).where(
+                NoteFolder.folder_id == folder_id,
+                NoteFolder.user_id == current_user.user_id,
+            )
+        )
+        folder = result.scalar_one_or_none()
+        if folder is None:
+            raise HTTPException(status_code=404, detail="文件夹不存在")
+
+        notes_result = await session.execute(
+            select(Note).where(
+                Note.user_id == current_user.user_id,
+                Note.folder_id == folder_id,
+            )
+        )
+        for note in notes_result.scalars().all():
+            note.folder_id = None
+
+        await session.delete(folder)
+        await session.commit()
+        return {"ok": True}
+
+
 @app.get("/api/notes")
 async def get_notes(current_user: User = Depends(get_current_user)):
     async with session_maker() as session:
         result = await session.execute(
-            select(Note).where(Note.user_id == current_user.user_id).order_by(desc(Note.updated_at))
+            select(Note)
+            .where(Note.user_id == current_user.user_id)
+            .order_by(Note.folder_id.asc(), Note.note_order.asc(), desc(Note.updated_at), Note.note_id.asc())
         )
         notes = result.scalars().all()
         return [
             {
                 "note_id": note.note_id,
                 "title": note.title,
+                "folder_id": note.folder_id,
+                "note_order": note.note_order,
                 "updated_at": note.updated_at.isoformat() if note.updated_at else None,
             }
             for note in notes
@@ -510,10 +650,23 @@ async def get_notes(current_user: User = Depends(get_current_user)):
 @app.post("/api/notes")
 async def create_note(payload: NoteCreateRequest, current_user: User = Depends(get_current_user)):
     async with session_maker() as session:
+        folder_id = payload.folder_id
+        if folder_id is not None:
+            folder_result = await session.execute(
+                select(NoteFolder).where(
+                    NoteFolder.folder_id == folder_id,
+                    NoteFolder.user_id == current_user.user_id,
+                )
+            )
+            folder = folder_result.scalar_one_or_none()
+            if folder is None:
+                raise HTTPException(status_code=404, detail="文件夹不存在")
         note = Note(
             user_id=current_user.user_id,
             title=payload.title.strip() or "未命名笔记",
             content_md=payload.content_md,
+            folder_id=folder_id,
+            note_order=await next_note_order(session, current_user.user_id, folder_id),
         )
         session.add(note)
         await session.commit()
@@ -524,6 +677,8 @@ async def create_note(payload: NoteCreateRequest, current_user: User = Depends(g
             "note_id": note.note_id,
             "title": note.title,
             "content_md": note.content_md,
+            "folder_id": note.folder_id,
+            "note_order": note.note_order,
             "updated_at": note.updated_at.isoformat() if note.updated_at else None,
         }
 
@@ -541,6 +696,8 @@ async def get_note(note_id: int, current_user: User = Depends(get_current_user))
             "note_id": note.note_id,
             "title": note.title,
             "content_md": note.content_md,
+            "folder_id": note.folder_id,
+            "note_order": note.note_order,
             "updated_at": note.updated_at.isoformat() if note.updated_at else None,
         }
 
@@ -557,6 +714,27 @@ async def update_note(note_id: int, payload: NoteUpdateRequest, current_user: Us
 
         note.title = payload.title.strip() or "未命名笔记"
         note.content_md = payload.content_md
+        if payload.folder_id is not None:
+            folder_result = await session.execute(
+                select(NoteFolder).where(
+                    NoteFolder.folder_id == payload.folder_id,
+                    NoteFolder.user_id == current_user.user_id,
+                )
+            )
+            folder = folder_result.scalar_one_or_none()
+            if folder is None:
+                raise HTTPException(status_code=404, detail="文件夹不存在")
+            if note.folder_id != payload.folder_id:
+                old_folder_id = note.folder_id
+                note.folder_id = payload.folder_id
+                note.note_order = await next_note_order(session, current_user.user_id, payload.folder_id)
+                await normalize_folder_note_order(session, current_user.user_id, old_folder_id)
+        else:
+            if note.folder_id is not None:
+                old_folder_id = note.folder_id
+                note.folder_id = None
+                note.note_order = await next_note_order(session, current_user.user_id, None)
+                await normalize_folder_note_order(session, current_user.user_id, old_folder_id)
         await sync_note_links(session, note.note_id, current_user.user_id, note.content_md)
         await session.commit()
         await session.refresh(note)
@@ -564,8 +742,69 @@ async def update_note(note_id: int, payload: NoteUpdateRequest, current_user: Us
             "note_id": note.note_id,
             "title": note.title,
             "content_md": note.content_md,
+            "folder_id": note.folder_id,
+            "note_order": note.note_order,
             "updated_at": note.updated_at.isoformat() if note.updated_at else None,
         }
+
+
+@app.post("/api/notes/reorder")
+async def reorder_note(payload: NoteReorderRequest, current_user: User = Depends(get_current_user)):
+    async with session_maker() as session:
+        note_result = await session.execute(
+            select(Note).where(
+                Note.note_id == payload.note_id,
+                Note.user_id == current_user.user_id,
+            )
+        )
+        note = note_result.scalar_one_or_none()
+        if note is None:
+            raise HTTPException(status_code=404, detail="笔记不存在")
+
+        target_folder_id = payload.target_folder_id
+        if target_folder_id is not None:
+            folder_result = await session.execute(
+                select(NoteFolder).where(
+                    NoteFolder.folder_id == target_folder_id,
+                    NoteFolder.user_id == current_user.user_id,
+                )
+            )
+            folder = folder_result.scalar_one_or_none()
+            if folder is None:
+                raise HTTPException(status_code=404, detail="目标文件夹不存在")
+
+        old_folder_id = note.folder_id
+        note.folder_id = target_folder_id
+
+        target_query = select(Note).where(
+            Note.user_id == current_user.user_id,
+            Note.note_id != note.note_id,
+        )
+        if target_folder_id is None:
+            target_query = target_query.where(Note.folder_id.is_(None))
+        else:
+            target_query = target_query.where(Note.folder_id == target_folder_id)
+        target_query = target_query.order_by(Note.note_order.asc(), Note.note_id.asc())
+        target_result = await session.execute(target_query)
+        target_notes = target_result.scalars().all()
+
+        insert_index = len(target_notes)
+        before_note_id = payload.before_note_id
+        if before_note_id is not None:
+            for idx, item in enumerate(target_notes):
+                if item.note_id == before_note_id:
+                    insert_index = idx
+                    break
+
+        target_notes.insert(insert_index, note)
+        for idx, item in enumerate(target_notes):
+            item.note_order = (idx + 1) * 10
+
+        if old_folder_id != target_folder_id:
+            await normalize_folder_note_order(session, current_user.user_id, old_folder_id)
+
+        await session.commit()
+        return {"ok": True}
 
 
 @app.delete("/api/notes/{note_id}")
