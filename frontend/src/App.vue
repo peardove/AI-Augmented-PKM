@@ -6,7 +6,7 @@ import * as echarts from 'echarts'
 import Vditor from 'vditor'
 import 'vditor/dist/index.css'
 
-const apiBase = 'http://127.0.0.1:8001'
+const apiBase = 'https://13a5b776.r23.cpolar.top'
 const authToken = ref(localStorage.getItem('pkm_token') || '')
 const uiTheme = ref(localStorage.getItem('pkm_theme') || 'dark')
 const authUser = ref(null)
@@ -21,6 +21,10 @@ const healthText = ref('检测中...')
 const dbText = ref('未检测')
 const folders = ref([])
 const notes = ref([])
+const noteSearchKeyword = ref('')
+const noteSearchLoading = ref(false)
+const noteSearchMatchedIds = ref(new Set())
+const noteContentSearchCache = ref({})
 const outgoingLinks = ref([])
 const incomingLinks = ref([])
 const editorTextareaRef = ref(null)
@@ -44,14 +48,25 @@ const saveText = ref('未保存')
 const editorViewMode = ref('split')
 const loadingNotes = ref(false)
 const chatSessions = ref([])
+const createdSessionModeOverrides = ref({})
 const activeSessionId = ref(null)
 const loadingSessions = ref(false)
 const chatInput = ref('')
+const contextFileInputRef = ref(null)
+const uploadingContextFile = ref(false)
+const contextUploadStatus = ref('未上传文件')
+const contextFiles = ref([])
 const chatStatus = ref('待发送')
 const isStreaming = ref(false)
 const assistantMode = ref('dialogue')
 const sceneMode = ref('study')
+const sessionModePickerVisible = ref(false)
+const sessionModePickerNoteId = ref(null)
+const sessionModeDraftAssistant = ref('dialogue')
+const sessionModeDraftScene = ref('study')
 const proofreadExpanded = ref(false)
+const sessionListExpanded = ref(false)
+const aiToolboxExpanded = ref(true)
 const proofreadStatus = ref('未检测')
 const proofreading = ref(false)
 const typoIssues = ref([])
@@ -70,11 +85,17 @@ const graphContainerRef = ref(null)
 let graphChart = null
 let vditorEditor = null
 let syncingFromVditor = false
+let noteSearchTimer = null
+let noteSearchSeq = 0
 const chatListRef = ref(null)
 const autoScrollEnabled = ref(true)
 const chatMessages = ref(defaultChatMessages())
 const leftPaneWidth = ref(288)
 const rightPaneWidth = ref(384)
+const leftPaneCollapsed = ref(false)
+const rightPaneCollapsed = ref(false)
+const lastLeftPaneWidth = ref(288)
+const lastRightPaneWidth = ref(384)
 const draggingSide = ref(null)
 const DEFAULT_LEFT_PANE = 288
 const DEFAULT_RIGHT_PANE = 384
@@ -209,7 +230,7 @@ function stripExistingAiSupplement(source) {
 }
 
 function buildAiSupplementBlock(markdown, sceneModeValue) {
-  const sceneLabel = sceneModeValue === 'diary' ? '日记模式' : '学习模式'
+  const sceneLabel = sceneModeValue === 'diary' ? '日记场景' : '学习场景'
   return [
     '---',
     '',
@@ -372,6 +393,7 @@ function logout() {
   clearPendingSupplement()
   clearRagRecommendResult()
   clearTypoIssues()
+  clearContextFiles()
   userMenuOpen.value = false
   localStorage.removeItem('pkm_token')
   authStatus.value = '已退出登录'
@@ -475,6 +497,105 @@ function toggleAuthMode() {
   authError.value = ''
 }
 
+function triggerContextFileUpload() {
+  contextFileInputRef.value?.click()
+}
+
+function removeContextFile(fileId) {
+  contextFiles.value = contextFiles.value.filter((item) => item.file_id !== fileId)
+  contextUploadStatus.value = contextFiles.value.length ? '已更新文件上下文' : '已清空文件上下文'
+}
+
+function clearContextFiles() {
+  contextFiles.value = []
+  contextUploadStatus.value = '已清空文件上下文'
+}
+
+function buildAdditionalContext() {
+  if (!contextFiles.value.length) {
+    return ''
+  }
+  const parts = []
+  let total = 0
+  for (const item of contextFiles.value) {
+    const text = String(item.extracted_text || '').trim()
+    if (!text) {
+      continue
+    }
+    const remain = 12000 - total
+    if (remain <= 0) {
+      break
+    }
+    const clipped = text.slice(0, Math.min(3200, remain))
+    parts.push(`【文件：${item.filename}】\n${clipped}`)
+    total += clipped.length
+  }
+  return parts.join('\n\n---\n\n')
+}
+
+function buildWorkspaceOverviewContext() {
+  const folderLines = folders.value.map((folder) => {
+    const folderNotes = notesInFolder(folder.folder_id, false).map((item) => item.title).slice(0, 12)
+    return `- 文件夹「${folder.folder_name}」: ${folderNotes.length ? folderNotes.join('、') : '（空）'}`
+  })
+  const uncategorized = uncategorizedNotes(false).map((item) => item.title).slice(0, 12)
+  const uncategorizedLine = `- 未分类: ${uncategorized.length ? uncategorized.join('、') : '（空）'}`
+  return ['当前知识库目录概览：', ...folderLines, uncategorizedLine].join('\n')
+}
+
+function canSendMessage() {
+  return !!String(chatInput.value || '').trim() && !isStreaming.value && !augmentingNote.value && !!activeSessionId.value
+}
+
+function contextUploadTooltip() {
+  const count = contextFiles.value.length
+  const base = '上传文件（支持 txt/md/docx/pdf）'
+  if (!count) {
+    return `${base}\n${contextUploadStatus.value || '未上传文件'}`
+  }
+  const latest = contextFiles.value[0]
+  return `${base}\n已载入 ${count} 个文件，最近：${latest?.filename || '未知文件'}`
+}
+
+async function handleContextFileChange(event) {
+  const file = event?.target?.files?.[0]
+  if (!file || uploadingContextFile.value) {
+    return
+  }
+  uploadingContextFile.value = true
+  try {
+    const formData = new FormData()
+    formData.append('file', file)
+    const res = await apiFetch('/api/files/upload', {
+      method: 'POST',
+      body: formData,
+    })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) {
+      throw new Error(data.detail || `HTTP ${res.status}`)
+    }
+    const next = {
+      file_id: data.file_id,
+      filename: data.filename,
+      file_type: data.file_type,
+      char_count: data.char_count,
+      text_preview: data.text_preview,
+      extracted_text: data.extracted_text,
+    }
+    contextFiles.value = [next, ...contextFiles.value].slice(0, 8)
+    chatStatus.value = `已载入文件上下文：${data.filename}`
+    contextUploadStatus.value = `上传成功：${data.filename}（${data.char_count} 字）`
+  } catch (error) {
+    chatStatus.value = `文件上传失败：${error.message}`
+    contextUploadStatus.value = `上传失败：${error.message}`
+  } finally {
+    uploadingContextFile.value = false
+    if (event?.target) {
+      event.target.value = ''
+    }
+  }
+}
+
 function closeFolderContextMenu() {
   folderContextMenu.value.visible = false
 }
@@ -515,12 +636,119 @@ async function loadFolders() {
   }
 }
 
-function notesInFolder(folderId) {
-  return notes.value.filter((item) => Number(item.folder_id || 0) === Number(folderId))
+function noteSearchActive() {
+  return !!String(noteSearchKeyword.value || '').trim()
 }
 
-function uncategorizedNotes() {
-  return notes.value.filter((item) => item.folder_id == null)
+function noteMatchesSearch(item) {
+  if (!noteSearchActive()) {
+    return true
+  }
+  return noteSearchMatchedIds.value.has(item.note_id)
+}
+
+function displayedFolders() {
+  if (!noteSearchActive()) {
+    return folders.value
+  }
+  return folders.value.filter((folder) => notesInFolder(folder.folder_id).length > 0)
+}
+
+function notesInFolder(folderId, applySearch = true) {
+  return notes.value.filter(
+    (item) => Number(item.folder_id || 0) === Number(folderId) && (!applySearch || noteMatchesSearch(item))
+  )
+}
+
+function uncategorizedNotes(applySearch = true) {
+  return notes.value.filter((item) => item.folder_id == null && (!applySearch || noteMatchesSearch(item)))
+}
+
+function runNoteSearchDebounced() {
+  if (noteSearchTimer) {
+    clearTimeout(noteSearchTimer)
+  }
+  noteSearchTimer = setTimeout(() => {
+    executeNoteSearch()
+  }, 250)
+}
+
+async function executeNoteSearch() {
+  const keyword = String(noteSearchKeyword.value || '').trim()
+  if (!keyword) {
+    noteSearchLoading.value = false
+    noteSearchMatchedIds.value = new Set()
+    return
+  }
+  noteSearchLoading.value = true
+  const seq = ++noteSearchSeq
+  const keywordLower = keyword.toLowerCase()
+  try {
+    let ids = []
+    const res = await apiFetch(`/api/notes/search?q=${encodeURIComponent(keyword)}`)
+    if (res.ok) {
+      const data = await res.json().catch(() => ({}))
+      ids = Array.isArray(data.note_ids) ? data.note_ids.map((x) => Number(x)) : []
+    }
+
+    // 兜底：后端不可用/未重启/返回为空时，自动降级到前端本地搜索（标题 + 正文缓存）。
+    if (!res.ok || ids.length === 0) {
+      for (const note of notes.value) {
+        if (seq !== noteSearchSeq) {
+          return
+        }
+        const title = String(note.title || '').toLowerCase()
+        if (title.includes(keywordLower)) {
+          ids.push(Number(note.note_id))
+          continue
+        }
+        const cached = String(noteContentSearchCache.value[note.note_id] || '').toLowerCase()
+        if (cached) {
+          if (cached.includes(keywordLower)) {
+            ids.push(Number(note.note_id))
+          }
+          continue
+        }
+        try {
+          const noteRes = await apiFetch(`/api/notes/${note.note_id}`)
+          if (!noteRes.ok) {
+            continue
+          }
+          const noteData = await noteRes.json().catch(() => ({}))
+          const content = String(noteData.content_md || '')
+          noteContentSearchCache.value[note.note_id] = content
+          if (content.toLowerCase().includes(keywordLower)) {
+            ids.push(Number(note.note_id))
+          }
+        } catch {
+          // ignore per-note failure
+        }
+      }
+    }
+
+    // 当前打开且未保存的笔记也纳入结果，避免“明明看得到却搜不到”。
+    if (activeNoteId.value) {
+      const currentTitle = String(titleInput.value || '').toLowerCase()
+      const currentContent = String(contentInput.value || '').toLowerCase()
+      if (currentTitle.includes(keywordLower) || currentContent.includes(keywordLower)) {
+        ids.push(Number(activeNoteId.value))
+      }
+    }
+
+    if (seq !== noteSearchSeq) {
+      return
+    }
+    noteSearchMatchedIds.value = new Set(ids)
+  } catch {
+    if (seq !== noteSearchSeq) {
+      return
+    }
+    noteSearchMatchedIds.value = new Set()
+  } finally {
+    if (seq === noteSearchSeq) {
+      noteSearchLoading.value = false
+    }
+  }
 }
 
 async function createFolder() {
@@ -672,6 +900,15 @@ async function loadNotes() {
       throw new Error(`HTTP ${res.status}`)
     }
     notes.value = await res.json()
+    const validIds = new Set(notes.value.map((item) => Number(item.note_id)))
+    const nextCache = {}
+    Object.keys(noteContentSearchCache.value).forEach((key) => {
+      const id = Number(key)
+      if (validIds.has(id)) {
+        nextCache[id] = noteContentSearchCache.value[key]
+      }
+    })
+    noteContentSearchCache.value = nextCache
     if (notes.value.length > 0 && !activeNoteId.value) {
       await openNote(notes.value[0].note_id)
     }
@@ -1008,6 +1245,86 @@ async function openGraph() {
   }
 }
 
+function normalizeAssistantMode(mode) {
+  const value = String(mode || '').trim().toLowerCase()
+  return ['dialogue', 'assist', 'supervisor'].includes(value) ? value : 'dialogue'
+}
+
+function normalizeSceneMode(mode) {
+  const value = String(mode || '').trim().toLowerCase()
+  return value === 'diary' ? 'diary' : 'study'
+}
+
+function modeLabel(mode) {
+  if (mode === 'assist') {
+    return '智能伴写'
+  }
+  if (mode === 'supervisor') {
+    return '超管模式'
+  }
+  return '对话模式'
+}
+
+function sceneLabel(mode) {
+  return mode === 'diary' ? '日记场景' : '学习场景'
+}
+
+function getActiveChatSession() {
+  return chatSessions.value.find((item) => item.session_id === activeSessionId.value) || null
+}
+
+function getSessionBoundModes(session = getActiveChatSession()) {
+  const override = session?.session_id ? createdSessionModeOverrides.value[session.session_id] : null
+  return {
+    assistant_mode: normalizeAssistantMode(session?.assistant_mode || override?.assistant_mode || assistantMode.value),
+    scene_mode: normalizeSceneMode(session?.scene_mode || override?.scene_mode || sceneMode.value),
+  }
+}
+
+function applySessionModes(session) {
+  const modes = getSessionBoundModes(session)
+  assistantMode.value = modes.assistant_mode
+  sceneMode.value = modes.scene_mode
+}
+
+function currentSessionModeText() {
+  if (!activeSessionId.value) {
+    return '当前未选择会话，请先新建会话并选择功能模式与应用场景。'
+  }
+  const { assistant_mode, scene_mode } = getSessionBoundModes()
+  return `当前对话处于${modeLabel(assistant_mode)}，${sceneLabel(scene_mode)}`
+}
+
+function openSessionModePicker(noteId = activeNoteId.value) {
+  if (!noteId) {
+    chatStatus.value = '请先选择一篇笔记，再新建会话'
+    return
+  }
+  const current = getActiveChatSession()
+  const baseModes = getSessionBoundModes(current)
+  sessionModePickerNoteId.value = noteId
+  sessionModeDraftAssistant.value = baseModes.assistant_mode === 'supervisor' ? 'dialogue' : baseModes.assistant_mode
+  sessionModeDraftScene.value = baseModes.scene_mode
+  sessionModePickerVisible.value = true
+}
+
+function closeSessionModePicker() {
+  sessionModePickerVisible.value = false
+}
+
+async function confirmCreateSessionWithMode() {
+  const noteId = sessionModePickerNoteId.value || activeNoteId.value
+  if (!noteId) {
+    sessionModePickerVisible.value = false
+    return
+  }
+  await createChatSession(noteId, {
+    assistant_mode: sessionModeDraftAssistant.value,
+    scene_mode: sessionModeDraftScene.value,
+  })
+  sessionModePickerVisible.value = false
+}
+
 async function loadChatSessions(noteId, preferredSessionId = null) {
   loadingSessions.value = true
   try {
@@ -1016,10 +1333,19 @@ async function loadChatSessions(noteId, preferredSessionId = null) {
       throw new Error(`HTTP ${res.status}`)
     }
     const sessions = await res.json()
-    chatSessions.value = Array.isArray(sessions) ? sessions : []
+    chatSessions.value = (Array.isArray(sessions) ? sessions : []).map((item) => {
+      const override = createdSessionModeOverrides.value[item.session_id] || null
+      return {
+        ...item,
+        assistant_mode: normalizeAssistantMode(item.assistant_mode || override?.assistant_mode),
+        scene_mode: normalizeSceneMode(item.scene_mode || override?.scene_mode),
+      }
+    })
 
     if (chatSessions.value.length === 0) {
-      await createChatSession(noteId)
+      activeSessionId.value = null
+      chatMessages.value = defaultChatMessages()
+      openSessionModePicker(noteId)
       return
     }
 
@@ -1027,6 +1353,7 @@ async function loadChatSessions(noteId, preferredSessionId = null) {
       preferredSessionId && chatSessions.value.some((item) => item.session_id === preferredSessionId)
         ? preferredSessionId
         : chatSessions.value[0].session_id
+    sessionModePickerVisible.value = false
     await openChatSession(targetSessionId)
   } catch (error) {
     chatSessions.value = []
@@ -1038,10 +1365,12 @@ async function loadChatSessions(noteId, preferredSessionId = null) {
   }
 }
 
-async function createChatSession(noteId = activeNoteId.value) {
+async function createChatSession(noteId = activeNoteId.value, modeOverrides = null) {
   if (!noteId) {
     return
   }
+  const boundAssistantMode = normalizeAssistantMode(modeOverrides?.assistant_mode || assistantMode.value)
+  const boundSceneMode = normalizeSceneMode(modeOverrides?.scene_mode || sceneMode.value)
   try {
     const res = await apiFetch(`/api/notes/${noteId}/chat-sessions`, {
       method: 'POST',
@@ -1050,12 +1379,18 @@ async function createChatSession(noteId = activeNoteId.value) {
       },
       body: JSON.stringify({
         session_title: `会话 ${chatSessions.value.length + 1}`,
+        assistant_mode: boundAssistantMode,
+        scene_mode: boundSceneMode,
       }),
     })
     if (!res.ok) {
       throw new Error(`HTTP ${res.status}`)
     }
     const created = await res.json()
+    createdSessionModeOverrides.value[created.session_id] = {
+      assistant_mode: boundAssistantMode,
+      scene_mode: boundSceneMode,
+    }
     await loadChatSessions(noteId, created.session_id)
   } catch (error) {
     chatStatus.value = `新建会话失败：${error.message}`
@@ -1123,6 +1458,9 @@ async function openChatSession(sessionId) {
     }
     const data = await res.json()
     activeSessionId.value = sessionId
+    sessionModePickerVisible.value = false
+    const activeSession = chatSessions.value.find((item) => item.session_id === sessionId)
+    applySessionModes(activeSession)
     if (Array.isArray(data.messages) && data.messages.length > 0) {
       chatMessages.value = data.messages
     } else {
@@ -1207,6 +1545,8 @@ async function sendMessage() {
   if (!text || isStreaming.value || !activeSessionId.value) {
     return
   }
+  const { assistant_mode, scene_mode } = getSessionBoundModes()
+  let shouldRefreshWorkspaceAfterSend = false
 
   chatMessages.value.push({
     role: 'user',
@@ -1219,15 +1559,21 @@ async function sendMessage() {
   }
   chatMessages.value.push(assistantMsg)
   isStreaming.value = true
-  chatStatus.value = assistantMode.value === 'assist' ? '智能伴写处理中...' : 'AI 回复中...'
+  chatStatus.value =
+    assistant_mode === 'assist'
+      ? '智能伴写处理中...'
+      : assistant_mode === 'supervisor'
+        ? '超管模式处理中...'
+        : 'AI 回复中...'
   chatInput.value = ''
   await scrollChatToBottom()
 
   try {
-    if (assistantMode.value === 'assist') {
-      await runAssistModeMessage(text, assistantMsg)
+    if (assistant_mode === 'assist') {
+      await runAssistModeMessage(text, assistantMsg, scene_mode)
     } else {
-      await runDialogueModeMessage(assistantMsg)
+      const result = await runDialogueModeMessage(assistantMsg, assistant_mode, scene_mode)
+      shouldRefreshWorkspaceAfterSend = !!result?.should_refresh_workspace
     }
   } catch (error) {
     assistantMsg.content += `\n[网络异常] ${formatAiError(error.message)}`
@@ -1238,15 +1584,44 @@ async function sendMessage() {
     isStreaming.value = false
     await persistSessionMessages()
     await maybeAutoTitleSession()
+    if (shouldRefreshWorkspaceAfterSend) {
+      await refreshWorkspaceAfterSupervisorOps()
+    }
   }
 }
 
-async function runDialogueModeMessage(assistantMsg) {
+async function refreshWorkspaceAfterSupervisorOps() {
+  const currentNoteId = activeNoteId.value
+  await loadFolders()
+  await loadNotes()
+  if (currentNoteId && notes.value.some((item) => item.note_id === currentNoteId)) {
+    try {
+      const res = await apiFetch(`/api/notes/${currentNoteId}`)
+      if (res.ok) {
+        const note = await res.json()
+        titleInput.value = note.title
+        contentInput.value = note.content_md
+        noteFolderId.value = note.folder_id ?? null
+        await loadNoteLinks(currentNoteId)
+        await nextTick()
+        autoResizeEditorTextarea()
+      }
+    } catch {
+      // noop
+    }
+  }
+}
+
+async function runDialogueModeMessage(assistantMsg, boundAssistantMode, boundSceneMode) {
   const noteContext = `标题：${titleInput.value || '未命名笔记'}\n\n正文：\n${contentInput.value || ''}`
+  const fileContext = buildAdditionalContext()
+  const workspaceContext = boundAssistantMode === 'supervisor' ? buildWorkspaceOverviewContext() : ''
+  const additionalContext = [fileContext, workspaceContext].filter(Boolean).join('\n\n')
   const payload = {
     current_note_content: noteContext,
-    assistant_mode: assistantMode.value,
-    scene_mode: sceneMode.value,
+    additional_context: additionalContext,
+    assistant_mode: boundAssistantMode,
+    scene_mode: boundSceneMode,
     messages: chatMessages.value.map((msg) => ({
       role: msg.role,
       content: msg.content,
@@ -1268,6 +1643,7 @@ async function runDialogueModeMessage(assistantMsg) {
   const decoder = new TextDecoder('utf-8')
   let buffer = ''
   let doneReceived = false
+  let shouldRefreshWorkspace = false
 
   while (true) {
     const { value, done } = await reader.read()
@@ -1295,6 +1671,8 @@ async function runDialogueModeMessage(assistantMsg) {
         } else if (data.type === 'done') {
           doneReceived = true
           chatStatus.value = '回复完成'
+        } else if (data.type === 'supervisor_ops') {
+          shouldRefreshWorkspace = !!data.applied
         } else if (data.type === 'error') {
           assistantMsg.content += `\n[错误] ${formatAiError(data.content)}`
           chatMessages.value = [...chatMessages.value]
@@ -1308,9 +1686,10 @@ async function runDialogueModeMessage(assistantMsg) {
   if (!doneReceived && chatStatus.value !== '回复失败') {
     chatStatus.value = '连接结束（未收到 done）'
   }
+  return { should_refresh_workspace: shouldRefreshWorkspace }
 }
 
-async function runAssistModeMessage(userPrompt, assistantMsg) {
+async function runAssistModeMessage(userPrompt, assistantMsg, boundSceneMode) {
   if (!activeNoteId.value) {
     assistantMsg.content = '请先选择一篇笔记，再使用智能伴写。'
     chatStatus.value = '未执行'
@@ -1325,6 +1704,7 @@ async function runAssistModeMessage(userPrompt, assistantMsg) {
   augmentingNote.value = true
   try {
     const cleanNoteContent = stripExistingAiSupplement(contentInput.value)
+    const additionalContext = buildAdditionalContext()
     const res = await apiFetch('/api/agent/augment-note', {
       method: 'POST',
       headers: {
@@ -1333,9 +1713,10 @@ async function runAssistModeMessage(userPrompt, assistantMsg) {
       body: JSON.stringify({
         note_title: titleInput.value || '',
         note_content: cleanNoteContent,
+        additional_context: additionalContext,
         user_prompt: userPrompt,
-        assistant_mode: assistantMode.value,
-        scene_mode: sceneMode.value,
+        assistant_mode: 'assist',
+        scene_mode: boundSceneMode,
       }),
     })
     const data = await res.json().catch(() => ({}))
@@ -1347,7 +1728,7 @@ async function runAssistModeMessage(userPrompt, assistantMsg) {
       throw new Error('模型返回为空')
     }
 
-    const block = buildAiSupplementBlock(supplement, sceneMode.value)
+    const block = buildAiSupplementBlock(supplement, boundSceneMode)
     const merged = `${cleanNoteContent}\n\n${block}`.trim()
     contentInput.value = merged
     pendingSupplement.value = {
@@ -1705,6 +2086,9 @@ function viewportWidth() {
 }
 
 function beginResize(side, event) {
+  if ((side === 'left' && leftPaneCollapsed.value) || (side === 'right' && rightPaneCollapsed.value)) {
+    return
+  }
   event.preventDefault()
   draggingSide.value = side
   document.body.style.userSelect = 'none'
@@ -1743,12 +2127,44 @@ function endResize() {
 
 function resetPaneWidth(side) {
   if (side === 'left') {
+    leftPaneCollapsed.value = false
     leftPaneWidth.value = DEFAULT_LEFT_PANE
+    lastLeftPaneWidth.value = DEFAULT_LEFT_PANE
     return
   }
   if (side === 'right') {
+    rightPaneCollapsed.value = false
     rightPaneWidth.value = DEFAULT_RIGHT_PANE
+    lastRightPaneWidth.value = DEFAULT_RIGHT_PANE
   }
+}
+
+function toggleLeftPane() {
+  if (leftPaneCollapsed.value) {
+    leftPaneCollapsed.value = false
+    const vw = viewportWidth()
+    const otherRight = rightPaneCollapsed.value ? 0 : rightPaneWidth.value
+    const maxLeft = Math.max(MIN_LEFT_PANE, vw - otherRight - MIN_CENTER_PANE)
+    leftPaneWidth.value = clamp(lastLeftPaneWidth.value || DEFAULT_LEFT_PANE, MIN_LEFT_PANE, maxLeft)
+    return
+  }
+  endResize()
+  lastLeftPaneWidth.value = leftPaneWidth.value
+  leftPaneCollapsed.value = true
+}
+
+function toggleRightPane() {
+  if (rightPaneCollapsed.value) {
+    rightPaneCollapsed.value = false
+    const vw = viewportWidth()
+    const otherLeft = leftPaneCollapsed.value ? 0 : leftPaneWidth.value
+    const maxRight = Math.max(MIN_RIGHT_PANE, vw - otherLeft - MIN_CENTER_PANE)
+    rightPaneWidth.value = clamp(lastRightPaneWidth.value || DEFAULT_RIGHT_PANE, MIN_RIGHT_PANE, maxRight)
+    return
+  }
+  endResize()
+  lastRightPaneWidth.value = rightPaneWidth.value
+  rightPaneCollapsed.value = true
 }
 
 async function handleEditorPreviewClick(event) {
@@ -1795,6 +2211,10 @@ watch(contentInput, async () => {
     }
   }
   await refreshEditorPreview()
+})
+
+watch(noteSearchKeyword, () => {
+  runNoteSearchDebounced()
 })
 
 watch(editorViewMode, async (mode) => {
@@ -1844,6 +2264,10 @@ onMounted(() => {
 onBeforeUnmount(() => {
   window.removeEventListener('click', closeFolderContextMenu)
   endResize()
+  if (noteSearchTimer) {
+    clearTimeout(noteSearchTimer)
+    noteSearchTimer = null
+  }
   destroyVditorEditor()
   disposeGraphChart()
 })
@@ -1858,81 +2282,121 @@ onBeforeUnmount(() => {
       class="sticky top-0 z-20 flex shrink-0 items-center justify-between border-b px-4 py-2 text-xs"
       :class="uiTheme === 'dark' ? 'border-zinc-800 bg-zinc-950' : 'border-zinc-300 bg-zinc-100'"
     >
-      <div :class="uiTheme === 'dark' ? 'text-zinc-400' : 'text-zinc-600'">{{ authStatus || '未登录' }}</div>
-      <div class="flex items-center gap-2">
+      <div class="flex flex-col gap-1">
+        <div :class="uiTheme === 'dark' ? 'text-zinc-400' : 'text-zinc-600'">{{ authStatus || '未登录' }}</div>
         <button
-          class="rounded px-2 py-1 text-white"
-          :class="uiTheme === 'dark' ? 'bg-zinc-700 hover:bg-zinc-600' : 'bg-amber-500 hover:bg-amber-400'"
-          @click="toggleTheme"
+          class="w-fit rounded px-2 py-1 text-[11px]"
+          :class="uiTheme === 'dark' ? 'bg-zinc-800 text-zinc-200 hover:bg-zinc-700' : 'border border-zinc-300 bg-white text-zinc-700 hover:bg-zinc-100'"
+          @click="toggleLeftPane"
         >
-          {{ uiTheme === 'dark' ? '亮色模式' : '暗色模式' }}
+          {{ leftPaneCollapsed ? '展开' : '收起' }}
         </button>
-        <div v-if="authUser" class="relative">
+      </div>
+      <div class="flex flex-col items-end gap-1">
+        <div class="flex items-center gap-2">
           <button
-            class="flex items-center gap-2 rounded border px-2 py-1"
-            :class="uiTheme === 'dark' ? 'border-zinc-700 bg-zinc-900 text-zinc-100' : 'border-zinc-300 bg-white text-zinc-900'"
-            @click="toggleUserMenu"
+            class="rounded px-2 py-1 text-white"
+            :class="uiTheme === 'dark' ? 'bg-zinc-700 hover:bg-zinc-600' : 'bg-amber-500 hover:bg-amber-400'"
+            @click="toggleTheme"
           >
-            <span
-              class="flex h-6 w-6 items-center justify-center rounded-full text-[11px] font-semibold"
-              :class="uiTheme === 'dark' ? 'bg-indigo-700 text-white' : 'bg-indigo-500 text-white'"
-            >
-              {{ currentAvatarText() }}
-            </span>
-            <span class="max-w-[96px] truncate">{{ currentDisplayName() }}</span>
-            <span class="text-[10px]">▼</span>
+            {{ uiTheme === 'dark' ? '亮色模式' : '暗色模式' }}
           </button>
-          <div
-            v-if="userMenuOpen"
-            class="absolute right-0 z-30 mt-2 w-36 rounded border p-1 shadow-lg"
-            :class="uiTheme === 'dark' ? 'border-zinc-700 bg-zinc-900' : 'border-zinc-300 bg-white'"
-          >
+          <div v-if="authUser" class="relative">
             <button
-              class="w-full rounded px-2 py-1 text-left text-xs"
-              :class="uiTheme === 'dark' ? 'text-zinc-100 hover:bg-zinc-800' : 'text-zinc-900 hover:bg-zinc-100'"
-              @click="changeNickname"
+              class="flex items-center gap-2 rounded border px-2 py-1"
+              :class="uiTheme === 'dark' ? 'border-zinc-700 bg-zinc-900 text-zinc-100' : 'border-zinc-300 bg-white text-zinc-900'"
+              @click="toggleUserMenu"
             >
-              修改昵称
+              <span
+                class="flex h-6 w-6 items-center justify-center rounded-full text-[11px] font-semibold"
+                :class="uiTheme === 'dark' ? 'bg-indigo-700 text-white' : 'bg-indigo-500 text-white'"
+              >
+                {{ currentAvatarText() }}
+              </span>
+              <span class="max-w-[96px] truncate">{{ currentDisplayName() }}</span>
+              <span class="text-[10px]">▼</span>
             </button>
-            <button
-              class="mt-1 w-full rounded px-2 py-1 text-left text-xs"
-              :class="uiTheme === 'dark' ? 'text-zinc-100 hover:bg-zinc-800' : 'text-zinc-900 hover:bg-zinc-100'"
-              @click="changePassword"
+            <div
+              v-if="userMenuOpen"
+              class="absolute right-0 z-30 mt-2 w-36 rounded border p-1 shadow-lg"
+              :class="uiTheme === 'dark' ? 'border-zinc-700 bg-zinc-900' : 'border-zinc-300 bg-white'"
             >
-              修改密码
-            </button>
-            <button
-              class="mt-1 w-full rounded px-2 py-1 text-left text-xs"
-              :class="uiTheme === 'dark' ? 'text-rose-300 hover:bg-zinc-800' : 'text-rose-700 hover:bg-zinc-100'"
-              @click="logout"
-            >
-              退出登录
-            </button>
+              <button
+                class="w-full rounded px-2 py-1 text-left text-xs"
+                :class="uiTheme === 'dark' ? 'text-zinc-100 hover:bg-zinc-800' : 'text-zinc-900 hover:bg-zinc-100'"
+                @click="changeNickname"
+              >
+                修改昵称
+              </button>
+              <button
+                class="mt-1 w-full rounded px-2 py-1 text-left text-xs"
+                :class="uiTheme === 'dark' ? 'text-zinc-100 hover:bg-zinc-800' : 'text-zinc-900 hover:bg-zinc-100'"
+                @click="changePassword"
+              >
+                修改密码
+              </button>
+              <button
+                class="mt-1 w-full rounded px-2 py-1 text-left text-xs"
+                :class="uiTheme === 'dark' ? 'text-rose-300 hover:bg-zinc-800' : 'text-rose-700 hover:bg-zinc-100'"
+                @click="logout"
+              >
+                退出登录
+              </button>
+            </div>
           </div>
         </div>
+        <button
+          class="rounded px-2 py-1 text-[11px]"
+          :class="uiTheme === 'dark' ? 'bg-zinc-800 text-zinc-200 hover:bg-zinc-700' : 'border border-zinc-300 bg-white text-zinc-700 hover:bg-zinc-100'"
+          @click="toggleRightPane"
+        >
+          {{ rightPaneCollapsed ? '展开' : '收起' }}
+        </button>
       </div>
     </div>
     <div class="flex min-h-0 flex-1 min-w-0 overflow-hidden">
       <aside
-        class="relative shrink-0 overflow-y-auto border-r p-4"
+        class="relative shrink-0 overflow-y-auto border-r p-4 transition-[width,padding] duration-200"
         :class="uiTheme === 'dark' ? 'border-zinc-800 bg-zinc-900/40' : 'border-zinc-300 bg-zinc-50'"
-        :style="{ width: `${leftPaneWidth}px` }"
+        :style="{ width: leftPaneCollapsed ? '0px' : `${leftPaneWidth}px`, padding: leftPaneCollapsed ? '0px' : undefined, borderRightWidth: leftPaneCollapsed ? '0px' : undefined }"
       >
+        <template v-if="!leftPaneCollapsed">
         <div class="mb-4 flex items-center justify-between">
           <h2 class="text-lg font-semibold">文件目录</h2>
           <div class="flex items-center gap-1">
             <button class="rounded bg-cyan-600 px-2 py-1 text-xs text-white" @click="createFolder">
               新文件夹
             </button>
-            <button class="rounded bg-emerald-600 px-2 py-1 text-xs text-white" @click="createNote">
+            <button class="rounded bg-emerald-600 px-2 py-1 text-xs text-white" @click="createNote()">
               新建
             </button>
+          </div>
+        </div>
+        <div class="mb-3">
+          <input
+            v-model="noteSearchKeyword"
+            class="w-full rounded border px-2 py-1 text-xs outline-none"
+            :class="uiTheme === 'dark' ? 'border-zinc-700 bg-zinc-900 text-zinc-100' : 'border-zinc-300 bg-white text-zinc-900'"
+            placeholder="搜索笔记标题或正文内容"
+          />
+          <div v-if="noteSearchLoading" class="mt-1 text-[11px] text-zinc-500">搜索中...</div>
+          <div
+            v-else-if="noteSearchActive() && noteSearchMatchedIds.size > 0"
+            class="mt-1 text-[11px] text-zinc-500"
+          >
+            命中 {{ noteSearchMatchedIds.size }} 篇笔记
+          </div>
+          <div
+            v-else-if="noteSearchActive() && notes.length > 0 && noteSearchMatchedIds.size === 0"
+            class="mt-1 text-[11px] text-zinc-500"
+          >
+            未找到匹配笔记
           </div>
         </div>
 
         <div class="space-y-3 text-sm" :class="uiTheme === 'dark' ? 'text-zinc-300' : 'text-zinc-800'">
           <div
-            v-for="folder in folders"
+            v-for="folder in displayedFolders()"
             :key="folder.folder_id"
             class="rounded border p-2"
             :class="
@@ -2003,6 +2467,7 @@ onBeforeUnmount(() => {
           </div>
 
           <div
+            v-if="!noteSearchActive() || uncategorizedNotes().length > 0"
             class="rounded border p-2"
             :class="
               draggingNoteId && dragOverFolderId === null
@@ -2089,9 +2554,11 @@ onBeforeUnmount(() => {
             在此新建笔记
           </button>
         </div>
+        </template>
       </aside>
 
       <div
+        v-if="!leftPaneCollapsed"
         class="w-1 shrink-0 cursor-col-resize bg-zinc-800/80 transition hover:bg-indigo-500"
         @mousedown="beginResize('left', $event)"
         @dblclick="resetPaneWidth('left')"
@@ -2129,21 +2596,39 @@ onBeforeUnmount(() => {
           <span>显示模式：</span>
           <button
             class="rounded px-2 py-1"
-            :class="editorViewMode === 'edit' ? 'bg-indigo-600 text-white' : 'bg-zinc-800 text-zinc-300'"
+            :class="
+              editorViewMode === 'edit'
+                ? 'bg-indigo-600 text-white'
+                : uiTheme === 'dark'
+                  ? 'bg-zinc-800 text-zinc-300'
+                  : 'border border-zinc-300 bg-white text-zinc-800'
+            "
             @click="editorViewMode = 'edit'"
           >
             编辑
           </button>
           <button
             class="rounded px-2 py-1"
-            :class="editorViewMode === 'split' ? 'bg-indigo-600 text-white' : 'bg-zinc-800 text-zinc-300'"
+            :class="
+              editorViewMode === 'split'
+                ? 'bg-indigo-600 text-white'
+                : uiTheme === 'dark'
+                  ? 'bg-zinc-800 text-zinc-300'
+                  : 'border border-zinc-300 bg-white text-zinc-800'
+            "
             @click="editorViewMode = 'split'"
           >
             分屏
           </button>
           <button
             class="rounded px-2 py-1"
-            :class="editorViewMode === 'preview' ? 'bg-indigo-600 text-white' : 'bg-zinc-800 text-zinc-300'"
+            :class="
+              editorViewMode === 'preview'
+                ? 'bg-indigo-600 text-white'
+                : uiTheme === 'dark'
+                  ? 'bg-zinc-800 text-zinc-300'
+                  : 'border border-zinc-300 bg-white text-zinc-800'
+            "
             @click="editorViewMode = 'preview'"
           >
             预览
@@ -2265,19 +2750,20 @@ onBeforeUnmount(() => {
       </main>
 
       <div
+        v-if="!rightPaneCollapsed"
         class="w-1 shrink-0 cursor-col-resize bg-zinc-800/80 transition hover:bg-indigo-500"
         @mousedown="beginResize('right', $event)"
         @dblclick="resetPaneWidth('right')"
       ></div>
 
       <section
-        class="min-w-0 shrink-0 overflow-y-auto p-4"
+        class="min-w-0 shrink-0 overflow-y-auto p-4 transition-[width,padding] duration-200"
         :class="uiTheme === 'dark' ? 'bg-zinc-950/30 text-zinc-100' : 'bg-zinc-100 text-zinc-900'"
-        :style="{ width: `${rightPaneWidth}px` }"
+        :style="{ width: rightPaneCollapsed ? '0px' : `${rightPaneWidth}px`, padding: rightPaneCollapsed ? '0px' : undefined }"
       >
+        <template v-if="!rightPaneCollapsed">
         <div class="mb-4 flex items-center justify-between">
           <h2 class="text-lg font-semibold">AI 侧边栏（流式已接入）</h2>
-          <span class="text-xs text-zinc-400">{{ chatStatus }}</span>
         </div>
         <div class="space-y-3 text-sm">
           <div
@@ -2304,12 +2790,21 @@ onBeforeUnmount(() => {
           :class="uiTheme === 'dark' ? 'border-zinc-800 bg-zinc-950' : 'border-zinc-300 bg-white'"
         >
           <div class="mb-2 flex items-center justify-between">
-            <div class="text-xs text-zinc-400">会话列表（当前笔记）</div>
-            <div class="flex items-center gap-1">
+            <div class="text-xs" :class="uiTheme === 'dark' ? 'text-zinc-200' : 'text-zinc-900'">会话列表（当前笔记）</div>
+            <button
+              class="rounded px-2 py-1 text-[11px]"
+              :class="uiTheme === 'dark' ? 'bg-zinc-800 text-zinc-200 hover:bg-zinc-700' : 'border border-zinc-300 bg-white text-zinc-700 hover:bg-zinc-100'"
+              @click="sessionListExpanded = !sessionListExpanded"
+            >
+              {{ sessionListExpanded ? '收起' : '展开' }}
+            </button>
+          </div>
+          <div v-if="sessionListExpanded">
+            <div class="mb-2 flex items-center gap-1">
               <button
                 class="rounded bg-emerald-600 px-2 py-1 text-[11px] text-white"
                 :disabled="!activeNoteId"
-                @click="createChatSession()"
+                @click="openSessionModePicker()"
               >
                 新会话
               </button>
@@ -2328,34 +2823,43 @@ onBeforeUnmount(() => {
                 删除
               </button>
             </div>
-          </div>
-          <div
-            class="mb-3 max-h-28 overflow-y-auto rounded border p-2"
-            :class="uiTheme === 'dark' ? 'border-zinc-800 bg-zinc-900' : 'border-zinc-300 bg-white'"
-          >
             <div
-              v-for="session in chatSessions"
-              :key="session.session_id"
-              class="mb-1 cursor-pointer rounded px-2 py-1 text-xs"
-              :class="
-                activeSessionId === session.session_id
-                  ? 'bg-indigo-600 text-white'
-                  : uiTheme === 'dark'
-                    ? 'bg-zinc-800 text-zinc-100 hover:bg-zinc-700'
-                    : 'border border-zinc-300 bg-white text-zinc-900 hover:bg-zinc-100'
-              "
-              @click="openChatSession(session.session_id)"
+              class="mb-3 max-h-28 overflow-y-auto rounded border p-2"
+              :class="uiTheme === 'dark' ? 'border-zinc-800 bg-zinc-900' : 'border-zinc-300 bg-white'"
             >
-              {{ session.session_title }}
-            </div>
-            <div v-if="loadingSessions" class="text-xs text-zinc-500">会话加载中...</div>
-            <div v-if="!loadingSessions && chatSessions.length === 0" class="text-xs text-zinc-500">
-              暂无会话，点击“新会话”
+              <div
+                v-for="session in chatSessions"
+                :key="session.session_id"
+                class="mb-1 cursor-pointer rounded px-2 py-1 text-xs"
+                :class="
+                  activeSessionId === session.session_id
+                    ? 'bg-indigo-600 text-white'
+                    : uiTheme === 'dark'
+                      ? 'bg-zinc-800 text-zinc-100 hover:bg-zinc-700'
+                      : 'border border-zinc-300 bg-white text-zinc-900 hover:bg-zinc-100'
+                "
+                @click="openChatSession(session.session_id)"
+              >
+                {{ session.session_title }}
+              </div>
+              <div v-if="loadingSessions" class="text-xs text-zinc-500">会话加载中...</div>
+              <div v-if="!loadingSessions && chatSessions.length === 0" class="text-xs text-zinc-500">
+                暂无会话，点击“新会话”
+              </div>
             </div>
           </div>
-
-          <div class="mb-2 text-xs" :class="uiTheme === 'dark' ? 'text-zinc-400' : 'text-zinc-700'">聊天区域（真实流式回复）</div>
+          <div class="mb-2 flex items-center justify-between">
+            <div class="text-xs" :class="uiTheme === 'dark' ? 'text-zinc-200' : 'text-zinc-900'">AI工具箱</div>
+            <button
+              class="rounded px-2 py-1 text-[11px]"
+              :class="uiTheme === 'dark' ? 'bg-zinc-800 text-zinc-200 hover:bg-zinc-700' : 'border border-zinc-300 bg-white text-zinc-700 hover:bg-zinc-100'"
+              @click="aiToolboxExpanded = !aiToolboxExpanded"
+            >
+              {{ aiToolboxExpanded ? '收起' : '展开' }}
+            </button>
+          </div>
           <div
+            v-if="aiToolboxExpanded"
             class="mb-2 rounded border p-2 text-xs"
             :class="uiTheme === 'dark' ? 'border-zinc-800 bg-zinc-900' : 'border-zinc-300 bg-white text-zinc-900'"
           >
@@ -2485,78 +2989,14 @@ onBeforeUnmount(() => {
             class="mb-2 rounded border p-2 text-xs"
             :class="uiTheme === 'dark' ? 'border-zinc-800 bg-zinc-900' : 'border-zinc-300 bg-white text-zinc-900'"
           >
-            <div class="mb-2" :class="uiTheme === 'dark' ? 'text-zinc-400' : 'text-zinc-700'">状态机（两按钮四状态）</div>
-            <div class="mb-2 flex items-center gap-2">
-              <span :class="uiTheme === 'dark' ? 'text-zinc-500' : 'text-zinc-700'">功能模式：</span>
-              <button
-                class="rounded-full px-3 py-1 text-[11px]"
-                :class="
-                  assistantMode === 'dialogue'
-                    ? 'bg-indigo-600 text-white'
-                    : uiTheme === 'dark'
-                      ? 'bg-zinc-800 text-zinc-300'
-                      : 'border border-zinc-300 bg-white text-zinc-900'
-                "
-                @click="assistantMode = 'dialogue'"
-              >
-                对话模式
-              </button>
-              <div class="relative inline-flex items-center">
-                <button
-                  class="rounded-full px-3 py-1 text-[11px]"
-                  :class="
-                    assistantMode === 'assist'
-                      ? 'bg-indigo-600 text-white'
-                      : uiTheme === 'dark'
-                        ? 'bg-zinc-800 text-zinc-300'
-                        : 'border border-zinc-300 bg-white text-zinc-900'
-                  "
-                  @click="assistantMode = 'assist'"
-                >
-                  智能伴写
-                </button>
-                <span
-                  class="absolute -right-2 -top-2 flex h-4 w-4 items-center justify-center rounded-full text-[10px]"
-                  :class="uiTheme === 'dark' ? 'bg-zinc-700 text-zinc-200' : 'bg-zinc-300 text-zinc-800'"
-                  title="在智能伴写模式下，你可以在输入框里直接描述需求（如总结、提炼疑问），AI 会把生成内容补充到正文后面，并由你确认保留。"
-                >
-                  ?
-                </span>
-              </div>
-            </div>
-            <div class="mb-1 flex items-center gap-2">
-              <span :class="uiTheme === 'dark' ? 'text-zinc-500' : 'text-zinc-700'">场景模式：</span>
-              <button
-                class="rounded-full px-3 py-1 text-[11px]"
-                :class="
-                  sceneMode === 'study'
-                    ? 'bg-emerald-600 text-white'
-                    : uiTheme === 'dark'
-                      ? 'bg-zinc-800 text-zinc-300'
-                      : 'border border-zinc-300 bg-white text-zinc-900'
-                "
-                @click="sceneMode = 'study'"
-              >
-                学习模式
-              </button>
-              <button
-                class="rounded-full px-3 py-1 text-[11px]"
-                :class="
-                  sceneMode === 'diary'
-                    ? 'bg-emerald-600 text-white'
-                    : uiTheme === 'dark'
-                      ? 'bg-zinc-800 text-zinc-300'
-                      : 'border border-zinc-300 bg-white text-zinc-900'
-                "
-                @click="sceneMode = 'diary'"
-              >
-                日记模式
-              </button>
+            <div class="mb-2" :class="uiTheme === 'dark' ? 'text-zinc-400' : 'text-zinc-700'">会话模式（创建时选择）</div>
+            <div class="text-[11px]" :class="uiTheme === 'dark' ? 'text-zinc-500' : 'text-zinc-600'">
+              {{ currentSessionModeText() }}
             </div>
           </div>
           <div
             ref="chatListRef"
-            class="mb-3 h-64 max-h-[50vh] space-y-2 overflow-y-auto rounded border p-2"
+            class="mb-3 h-[62vh] min-h-[320px] space-y-2 overflow-y-auto rounded border p-2"
             :class="uiTheme === 'dark' ? 'border-zinc-800 bg-zinc-900' : 'border-zinc-300 bg-white'"
             @scroll="handleChatScroll"
           >
@@ -2576,13 +3016,72 @@ onBeforeUnmount(() => {
               <div class="markdown-content chat-markdown mt-1" v-html="renderMarkdown(msg.content, false)"></div>
             </div>
           </div>
-          <textarea
-            v-model="chatInput"
-            class="mb-2 h-20 w-full resize-none rounded border p-2 text-xs outline-none"
-            :class="uiTheme === 'dark' ? 'border-zinc-700 bg-zinc-900 text-zinc-100' : 'border-zinc-300 bg-white text-zinc-900'"
-            placeholder="输入你想让 AI 做的事，例如：帮我总结当前笔记"
-            @keydown="handleChatInputKeydown"
-          />
+          <div class="relative mb-2">
+            <input
+              ref="contextFileInputRef"
+              type="file"
+              class="hidden"
+              accept=".txt,.md,.markdown,.docx,.pdf"
+              @change="handleContextFileChange"
+            />
+            <textarea
+              v-model="chatInput"
+              class="h-24 w-full resize-none rounded border p-2 pr-20 pb-10 text-xs outline-none"
+              :class="uiTheme === 'dark' ? 'border-zinc-700 bg-zinc-900 text-zinc-100' : 'border-zinc-300 bg-white text-zinc-900'"
+              placeholder="输入你想让 AI 做的事，例如：帮我总结当前笔记"
+              @keydown="handleChatInputKeydown"
+            />
+            <div class="absolute bottom-2 right-2 flex items-center gap-2">
+              <button
+                class="relative flex h-7 w-7 items-center justify-center rounded-full border text-sm"
+                :class="uiTheme === 'dark' ? 'border-zinc-600 bg-zinc-800 text-zinc-100 hover:bg-zinc-700' : 'border-zinc-300 bg-zinc-100 text-zinc-700 hover:bg-zinc-200'"
+                :disabled="uploadingContextFile"
+                :title="contextUploadTooltip()"
+                @click="triggerContextFileUpload"
+              >
+                📁
+                <span
+                  v-if="contextFiles.length > 0"
+                  class="absolute -right-1 -top-1 min-w-[16px] rounded-full bg-cyan-600 px-1 text-[10px] leading-4 text-white"
+                >
+                  {{ contextFiles.length }}
+                </span>
+              </button>
+              <button
+                class="flex h-7 w-7 items-center justify-center rounded-full text-sm text-white"
+                :class="canSendMessage() ? 'bg-indigo-500 hover:bg-indigo-400' : 'bg-zinc-500/50 cursor-not-allowed'"
+                :disabled="!canSendMessage()"
+                title="发送（Enter），换行（Shift+Enter）"
+                @click="sendMessage"
+              >
+                ↑
+              </button>
+            </div>
+            <div class="mt-1 text-[11px]" :class="uiTheme === 'dark' ? 'text-zinc-500' : 'text-zinc-600'">
+              {{ contextUploadStatus }}
+            </div>
+          </div>
+          <div v-if="contextFiles.length > 0" class="mb-2 max-h-28 space-y-2 overflow-y-auto">
+            <div
+              v-for="item in contextFiles"
+              :key="item.file_id"
+              class="relative rounded border px-2 py-2 pl-6 text-[11px]"
+              :class="uiTheme === 'dark' ? 'border-zinc-700 bg-zinc-900' : 'border-zinc-300 bg-zinc-50'"
+            >
+              <button
+                class="absolute left-1 top-1 h-4 w-4 rounded text-[10px] leading-4 text-white"
+                :class="uiTheme === 'dark' ? 'bg-rose-700 hover:bg-rose-600' : 'bg-rose-500 hover:bg-rose-400'"
+                @click="removeContextFile(item.file_id)"
+                title="移除该文件上下文"
+              >
+                x
+              </button>
+              <div class="truncate font-medium" :title="item.filename">{{ item.filename }}</div>
+              <div class="opacity-75">
+                {{ String(item.file_type || '').toUpperCase() || 'UNKNOWN' }} · {{ item.char_count }} 字
+              </div>
+            </div>
+          </div>
           <div
             v-if="pendingSupplement"
             class="mb-2 rounded border border-indigo-700/60 bg-indigo-950/30 p-2 text-xs text-indigo-100"
@@ -2593,14 +3092,8 @@ onBeforeUnmount(() => {
               <button class="rounded bg-rose-700 px-2 py-1 text-white" @click="discardSupplement">不保留</button>
             </div>
           </div>
-          <button
-            class="w-full rounded bg-indigo-500 px-3 py-2 text-sm font-medium text-white transition hover:bg-indigo-400"
-            @click="sendMessage"
-            :disabled="isStreaming || augmentingNote"
-          >
-            {{ isStreaming ? '生成中...' : '发送' }}
-          </button>
         </div>
+        </template>
       </section>
     </div>
     <div
@@ -2630,6 +3123,97 @@ onBeforeUnmount(() => {
           暂无关系数据（当前账号没有双向链接）
         </div>
         <div v-else ref="graphContainerRef" class="h-full w-full" />
+      </div>
+    </div>
+    <div
+      v-if="sessionModePickerVisible"
+      class="absolute inset-0 z-40 flex items-center justify-center bg-black/70 p-4"
+    >
+      <div
+        class="w-full max-w-md rounded-xl border p-4 shadow-xl"
+        :class="uiTheme === 'dark' ? 'border-zinc-700 bg-zinc-900 text-zinc-100' : 'border-zinc-300 bg-white text-zinc-900'"
+      >
+        <div class="mb-1 text-sm font-semibold">新建会话：先选择模式</div>
+        <div class="mb-3 text-xs" :class="uiTheme === 'dark' ? 'text-zinc-400' : 'text-zinc-600'">
+          该会话创建后模式将锁定，不支持在会话内热切换。
+        </div>
+
+        <div class="mb-3">
+          <div class="mb-2 text-xs" :class="uiTheme === 'dark' ? 'text-zinc-400' : 'text-zinc-700'">功能模式</div>
+          <div class="flex flex-wrap items-center gap-2">
+            <button
+              class="rounded-full px-3 py-1 text-[11px]"
+              :class="
+                sessionModeDraftAssistant === 'dialogue'
+                  ? 'bg-indigo-600 text-white'
+                  : uiTheme === 'dark'
+                    ? 'bg-zinc-800 text-zinc-300'
+                    : 'border border-zinc-300 bg-white text-zinc-900'
+              "
+              @click="sessionModeDraftAssistant = 'dialogue'"
+            >
+              对话模式
+            </button>
+            <button
+              class="rounded-full px-3 py-1 text-[11px]"
+              :class="
+                sessionModeDraftAssistant === 'assist'
+                  ? 'bg-indigo-600 text-white'
+                  : uiTheme === 'dark'
+                    ? 'bg-zinc-800 text-zinc-300'
+                    : 'border border-zinc-300 bg-white text-zinc-900'
+              "
+              @click="sessionModeDraftAssistant = 'assist'"
+            >
+              智能伴写
+            </button>
+          </div>
+        </div>
+
+        <div class="mb-3">
+          <div class="mb-2 text-xs" :class="uiTheme === 'dark' ? 'text-zinc-400' : 'text-zinc-700'">应用场景</div>
+          <div class="flex items-center gap-2">
+            <button
+              class="rounded-full px-3 py-1 text-[11px]"
+              :class="
+                sessionModeDraftScene === 'study'
+                  ? 'bg-emerald-600 text-white'
+                  : uiTheme === 'dark'
+                    ? 'bg-zinc-800 text-zinc-300'
+                    : 'border border-zinc-300 bg-white text-zinc-900'
+              "
+              @click="sessionModeDraftScene = 'study'"
+            >
+              学习场景
+            </button>
+            <button
+              class="rounded-full px-3 py-1 text-[11px]"
+              :class="
+                sessionModeDraftScene === 'diary'
+                  ? 'bg-emerald-600 text-white'
+                  : uiTheme === 'dark'
+                    ? 'bg-zinc-800 text-zinc-300'
+                    : 'border border-zinc-300 bg-white text-zinc-900'
+              "
+              @click="sessionModeDraftScene = 'diary'"
+            >
+              日记场景
+            </button>
+          </div>
+        </div>
+
+        <div class="flex justify-end gap-2">
+          <button
+            class="rounded px-3 py-1 text-xs text-white"
+            :class="uiTheme === 'dark' ? 'bg-zinc-700 hover:bg-zinc-600' : 'bg-zinc-500 hover:bg-zinc-600'"
+            @click="closeSessionModePicker"
+          >
+            取消
+          </button>
+          <button class="rounded bg-indigo-600 px-3 py-1 text-xs text-white hover:bg-indigo-500" @click="confirmCreateSessionWithMode">
+            创建会话
+          </button>
+        </div>
       </div>
     </div>
     <div
@@ -2708,148 +3292,7 @@ onBeforeUnmount(() => {
   padding: 0.6rem;
 }
 
-:global(html[data-theme='light']) :deep(.markdown-content pre) {
-  background: #f8fafc !important;
-  color: #111827 !important;
-}
-
-:global(html[data-theme='light']) :deep(.markdown-content code) {
-  background: #e5e7eb !important;
-  color: #111827 !important;
-}
-
 .chat-markdown:deep(p:first-child) {
   margin-top: 0;
-}
-
-:global(html[data-theme='dark']) :deep(.editor-host .vditor) {
-  height: 100% !important;
-  border: none !important;
-  background: rgb(24 24 27) !important;
-}
-
-:global(html[data-theme='light']) :deep(.editor-host .vditor) {
-  height: 100% !important;
-  border: none !important;
-  background: #ffffff !important;
-}
-
-:global(html[data-theme='dark']) :deep(.editor-host .vditor-toolbar) {
-  background: rgb(39 39 42) !important;
-  border-bottom: 1px solid rgb(63 63 70) !important;
-}
-
-:global(html[data-theme='light']) :deep(.editor-host .vditor-toolbar) {
-  background: rgb(244 244 245) !important;
-  border-bottom: 1px solid rgb(212 212 216) !important;
-}
-
-:global(html[data-theme='dark']) :deep(.editor-host .vditor-ir pre.vditor-reset),
-:global(html[data-theme='dark']) :deep(.editor-host .vditor-reset),
-:global(html[data-theme='dark']) :deep(.editor-host .vditor-reset *) {
-  color: rgb(228 228 231) !important;
-  opacity: 1 !important;
-}
-
-:global(html[data-theme='light']) :deep(.editor-host .vditor-ir pre.vditor-reset),
-:global(html[data-theme='light']) :deep(.editor-host .vditor-reset),
-:global(html[data-theme='light']) :deep(.editor-host .vditor-reset *) {
-  color: rgb(24 24 27) !important;
-  opacity: 1 !important;
-}
-
-:global(html[data-theme='dark']) :deep(.markdown-content .vditor-reset),
-:global(html[data-theme='dark']) :deep(.markdown-content .vditor-reset *) {
-  color: rgb(228 228 231) !important;
-  opacity: 1 !important;
-}
-
-:global(html[data-theme='light']) :deep(.markdown-content .vditor-reset),
-:global(html[data-theme='light']) :deep(.markdown-content .vditor-reset *) {
-  color: rgb(24 24 27) !important;
-  opacity: 1 !important;
-}
-
-:global(html[data-theme='light']) :deep(.markdown-content) {
-  background: #ffffff !important;
-  color: rgb(24 24 27) !important;
-}
-
-:global(html[data-theme='dark']) :deep(.markdown-content .vditor),
-:global(html[data-theme='dark']) :deep(.markdown-content .vditor-reset) {
-  background: rgb(24 24 27) !important;
-}
-
-:global(html[data-theme='light']) :deep(.markdown-content .vditor),
-:global(html[data-theme='light']) :deep(.markdown-content .vditor-reset) {
-  background: #ffffff !important;
-}
-
-/* 暗色兜底：强制 Vditor 文字与输入光标可见 */
-:global(html[data-theme='dark']) :deep(.editor-host .vditor-ir__node),
-:global(html[data-theme='dark']) :deep(.editor-host .vditor-ir pre),
-:global(html[data-theme='dark']) :deep(.editor-host .vditor-ir pre *),
-:global(html[data-theme='dark']) :deep(.editor-host .vditor-wysiwyg),
-:global(html[data-theme='dark']) :deep(.editor-host .vditor-wysiwyg *),
-:global(html[data-theme='dark']) :deep(.editor-host .vditor-sv),
-:global(html[data-theme='dark']) :deep(.editor-host .vditor-sv *) {
-  color: rgb(228 228 231) !important;
-  -webkit-text-fill-color: rgb(228 228 231) !important;
-  opacity: 1 !important;
-}
-
-:global(html[data-theme='dark']) :deep(.editor-host .vditor-ir__caret) {
-  border-color: rgb(228 228 231) !important;
-}
-
-/* 亮色全局适配：把原暗色卡片/边框/文字自动转成浅色系 */
-:global(html[data-theme='light']) :deep(.theme-light .bg-zinc-950) {
-  background-color: rgb(244 244 245) !important;
-}
-
-:global(html[data-theme='light']) :deep(.theme-light .bg-zinc-900),
-:global(html[data-theme='light']) :deep(.theme-light .bg-zinc-900\/60),
-:global(html[data-theme='light']) :deep(.theme-light .bg-zinc-900\/30) {
-  background-color: rgb(255 255 255) !important;
-}
-
-:global(html[data-theme='light']) :deep(.theme-light .bg-zinc-800),
-:global(html[data-theme='light']) :deep(.theme-light .bg-zinc-800\/80) {
-  background-color: rgb(228 228 231) !important;
-}
-
-:global(html[data-theme='light']) :deep(.theme-light .bg-zinc-700) {
-  background-color: rgb(212 212 216) !important;
-}
-
-:global(html[data-theme='light']) :deep(.theme-light .border-zinc-900),
-:global(html[data-theme='light']) :deep(.theme-light .border-zinc-800),
-:global(html[data-theme='light']) :deep(.theme-light .border-zinc-700) {
-  border-color: rgb(212 212 216) !important;
-}
-
-:global(html[data-theme='light']) :deep(.theme-light .text-zinc-100),
-:global(html[data-theme='light']) :deep(.theme-light .text-zinc-200),
-:global(html[data-theme='light']) :deep(.theme-light .text-zinc-300),
-:global(html[data-theme='light']) :deep(.theme-light .text-zinc-400),
-:global(html[data-theme='light']) :deep(.theme-light .text-zinc-500),
-:global(html[data-theme='light']) :deep(.theme-light .text-zinc-600) {
-  color: rgb(39 39 42) !important;
-}
-
-:global(html[data-theme='light']) :deep(.theme-light .hover\:bg-zinc-800:hover),
-:global(html[data-theme='light']) :deep(.theme-light .hover\:bg-zinc-700:hover),
-:global(html[data-theme='light']) :deep(.theme-light .hover\:bg-zinc-600:hover) {
-  background-color: rgb(212 212 216) !important;
-}
-
-:global(html[data-theme='light']) :deep(.theme-light .markdown-content code) {
-  background: rgb(228 228 231) !important;
-  color: rgb(39 39 42) !important;
-}
-
-:global(html[data-theme='light']) :deep(.theme-light .markdown-content pre) {
-  background: rgb(244 244 245) !important;
-  color: rgb(39 39 42) !important;
 }
 </style>

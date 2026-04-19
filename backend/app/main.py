@@ -7,23 +7,26 @@ import re
 import secrets
 import time
 import asyncio
+from io import BytesIO
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import AsyncGenerator
+from typing import Any, AsyncGenerator, Literal
 
 from dotenv import load_dotenv
 
 env_file_path = Path(__file__).resolve().parents[1] / ".env"
 load_dotenv(dotenv_path=env_file_path, override=True)
 
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from openai import AsyncOpenAI
 from pydantic import BaseModel
+from docx import Document
+import fitz
 from sentence_transformers import SentenceTransformer
-from sqlalchemy import delete, desc, func, select, text
+from sqlalchemy import delete, desc, func, or_, select, text
 
 from .db import (
     Note,
@@ -123,17 +126,18 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(title="AI-Augmented PKM API (MVP)", lifespan=lifespan)
 
-frontend_origin = os.getenv("FRONTEND_ORIGIN", "http://localhost:5173").strip()
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[frontend_origin],
-    allow_credentials=True,
+    allow_origins=["*"],
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 bearer_scheme = HTTPBearer(auto_error=False)
 SECRET_KEY = os.getenv("SECRET_KEY", "dev-secret-key-change-me").strip()
 TOKEN_EXPIRE_SECONDS = int(os.getenv("TOKEN_EXPIRE_SECONDS", "1209600"))
+MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", "20971520"))  # 20MB
+MAX_PARSED_CONTEXT_CHARS = int(os.getenv("MAX_PARSED_CONTEXT_CHARS", "20000"))
 
 
 class NoteCreateRequest(BaseModel):
@@ -164,6 +168,7 @@ class AgentChatRequest(BaseModel):
     current_note_content: str
     assistant_mode: str = "dialogue"
     scene_mode: str = "study"
+    additional_context: str = ""
 
 
 class TypoProofreadRequest(BaseModel):
@@ -182,6 +187,7 @@ class NoteAugmentRequest(BaseModel):
     user_prompt: str = ""
     assistant_mode: str = "assist"
     scene_mode: str = "study"
+    additional_context: str = ""
 
 
 class RagRecommendRequest(BaseModel):
@@ -197,7 +203,9 @@ class ChatHistoryRequest(BaseModel):
 
 
 class ChatSessionCreateRequest(BaseModel):
-    session_title: str = "閺傞绱扮拠?"
+    session_title: str = "新会话"
+    assistant_mode: Literal["dialogue", "assist", "supervisor"] = "dialogue"
+    scene_mode: Literal["study", "diary"] = "study"
 
 
 class ChatSessionMessagesUpdateRequest(BaseModel):
@@ -323,6 +331,44 @@ def validate_username(username: str) -> None:
             status_code=400,
             detail="用户名只允许 3-32 位英文/数字/下划线",
         )
+
+
+def decode_text_bytes(raw_bytes: bytes) -> str:
+    for encoding in ("utf-8", "utf-8-sig", "gb18030", "gbk"):
+        try:
+            return raw_bytes.decode(encoding)
+        except Exception:
+            continue
+    return raw_bytes.decode("utf-8", errors="ignore")
+
+
+def parse_uploaded_file_text(filename: str, raw_bytes: bytes) -> str:
+    suffix = Path(filename or "").suffix.lower()
+    if suffix in (".txt", ".md", ".markdown"):
+        return decode_text_bytes(raw_bytes)
+    if suffix == ".docx":
+        document = Document(BytesIO(raw_bytes))
+        lines: list[str] = []
+        for paragraph in document.paragraphs:
+            text_line = (paragraph.text or "").strip()
+            if text_line:
+                lines.append(text_line)
+        for table in document.tables:
+            for row in table.rows:
+                cells = [((cell.text or "").strip()) for cell in row.cells]
+                cells = [cell for cell in cells if cell]
+                if cells:
+                    lines.append(" | ".join(cells))
+        return "\n".join(lines)
+    if suffix == ".pdf":
+        doc = fitz.open(stream=raw_bytes, filetype="pdf")
+        pages: list[str] = []
+        for page in doc:
+            pages.append(page.get_text("text"))
+        return "\n".join(pages)
+    if suffix == ".doc":
+        raise HTTPException(status_code=400, detail="暂不支持 .doc（老格式），请先另存为 .docx 后再上传")
+    raise HTTPException(status_code=400, detail="暂不支持该文件类型，仅支持 txt/md/docx/pdf")
 
 
 def validate_password(password: str) -> None:
@@ -531,6 +577,50 @@ async def pg_ping():
     return {"ok": True, "db": "postgresql", "enabled": True, "pgvector": has_vector}
 
 
+@app.post("/api/files/upload")
+async def upload_context_file(
+    file: UploadFile = File(...),
+    _: User = Depends(get_current_user),
+):
+    filename = (file.filename or "").strip()
+    if not filename:
+        raise HTTPException(status_code=400, detail="文件名为空")
+    suffix = Path(filename).suffix.lower()
+    if suffix not in (".txt", ".md", ".markdown", ".docx", ".pdf"):
+        if suffix == ".doc":
+            raise HTTPException(status_code=400, detail="暂不支持 .doc（老格式），请先另存为 .docx")
+        raise HTTPException(status_code=400, detail="仅支持 txt/md/docx/pdf 文件")
+
+    raw_bytes = await file.read()
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="文件为空")
+    if len(raw_bytes) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=400, detail=f"文件过大，单文件上限 {MAX_UPLOAD_BYTES // (1024 * 1024)}MB")
+
+    try:
+        extracted_text = parse_uploaded_file_text(filename, raw_bytes).strip()
+    except HTTPException:
+        raise
+    except Exception as error:
+        raise HTTPException(status_code=400, detail=f"文件解析失败：{error}")
+
+    if not extracted_text:
+        raise HTTPException(status_code=400, detail="未提取到有效文本（可能是扫描版 PDF）")
+
+    if len(extracted_text) > MAX_PARSED_CONTEXT_CHARS:
+        extracted_text = extracted_text[:MAX_PARSED_CONTEXT_CHARS]
+
+    preview = extracted_text[:280]
+    return {
+        "file_id": f"ctx_{secrets.token_hex(6)}",
+        "filename": filename,
+        "file_type": suffix.lstrip("."),
+        "char_count": len(extracted_text),
+        "text_preview": preview,
+        "extracted_text": extracted_text,
+    }
+
+
 @app.get("/api/folders")
 async def get_folders(current_user: User = Depends(get_current_user)):
     async with session_maker() as session:
@@ -645,6 +735,28 @@ async def get_notes(current_user: User = Depends(get_current_user)):
             }
             for note in notes
         ]
+
+
+@app.get("/api/notes/search")
+async def search_notes(q: str = "", current_user: User = Depends(get_current_user)):
+    keyword = (q or "").strip()
+    if not keyword:
+        return {"note_ids": []}
+    pattern = f"%{keyword}%"
+    async with session_maker() as session:
+        result = await session.execute(
+            select(Note.note_id)
+            .where(
+                Note.user_id == current_user.user_id,
+                or_(
+                    Note.title.like(pattern),
+                    Note.content_md.like(pattern),
+                ),
+            )
+            .order_by(desc(Note.updated_at), Note.note_id.desc())
+            .limit(500)
+        )
+        return {"note_ids": [int(row.note_id) for row in result.all()]}
 
 
 @app.post("/api/notes")
@@ -913,6 +1025,8 @@ async def get_chat_sessions(note_id: int, current_user: User = Depends(get_curre
             {
                 "session_id": item.session_id,
                 "session_title": item.session_title,
+                "assistant_mode": item.assistant_mode or "dialogue",
+                "scene_mode": item.scene_mode or "study",
                 "updated_at": item.updated_at.isoformat() if item.updated_at else None,
             }
             for item in sessions
@@ -935,6 +1049,8 @@ async def create_chat_session(
             note_id=note_id,
             user_id=current_user.user_id,
             session_title=payload.session_title.strip() or "新会话",
+            assistant_mode=(payload.assistant_mode or "dialogue").strip().lower(),
+            scene_mode=(payload.scene_mode or "study").strip().lower(),
         )
         session.add(chat_session)
         await session.commit()
@@ -942,6 +1058,8 @@ async def create_chat_session(
         return {
             "session_id": chat_session.session_id,
             "session_title": chat_session.session_title,
+            "assistant_mode": chat_session.assistant_mode or "dialogue",
+            "scene_mode": chat_session.scene_mode or "study",
             "updated_at": chat_session.updated_at.isoformat() if chat_session.updated_at else None,
         }
 
@@ -968,6 +1086,8 @@ async def rename_chat_session(
         return {
             "session_id": chat_session.session_id,
             "session_title": chat_session.session_title,
+            "assistant_mode": chat_session.assistant_mode or "dialogue",
+            "scene_mode": chat_session.scene_mode or "study",
             "updated_at": chat_session.updated_at.isoformat() if chat_session.updated_at else None,
         }
 
@@ -1210,8 +1330,235 @@ def try_parse_json_object(raw_text: str) -> dict:
         return {}
 
 
+def strip_supervisor_ops_block(raw_text: str) -> str:
+    text = raw_text or ""
+    cleaned = re.sub(r"```(?:ops|json)?\s*[\s\S]*?```", "", text, flags=re.IGNORECASE).strip()
+    return cleaned
+
+
+def extract_supervisor_operations(raw_text: str) -> list[dict]:
+    text = (raw_text or "").strip()
+    if not text:
+        return []
+    # 兼容匹配 ```json, ```ops, 或者直接是 ``` 包裹的 JSON
+    match = re.search(r"```(?:ops|json)?\s*([\s\S]*?)\s*```", text, flags=re.IGNORECASE)
+    if not match:
+        return []
+    candidate = match.group(1).strip()
+    obj = try_parse_json_object(candidate)
+    ops = obj.get("operations") if isinstance(obj, dict) else None
+    if not isinstance(ops, list):
+        return []
+    valid: list[dict] = []
+    for item in ops:
+        if isinstance(item, dict):
+            valid.append(item)
+    return valid
+
+
+async def find_note_by_title(session, user_id: int, note_title: str) -> Note | None:
+    title = (note_title or "").strip()
+    if not title:
+        return None
+    result = await session.execute(
+        select(Note)
+        .where(
+            Note.user_id == user_id,
+            Note.title == title,
+        )
+        .order_by(desc(Note.updated_at), desc(Note.note_id))
+    )
+    return result.scalars().first()
+
+
+async def find_or_create_folder(session, user_id: int, folder_name: str) -> NoteFolder:
+    clean_name = (folder_name or "").strip() or "未命名文件夹"
+    result = await session.execute(
+        select(NoteFolder)
+        .where(
+            NoteFolder.user_id == user_id,
+            NoteFolder.folder_name == clean_name,
+        )
+        .order_by(NoteFolder.folder_id.asc())
+    )
+    folder = result.scalars().first()
+    if folder is not None:
+        return folder
+    folder = NoteFolder(user_id=user_id, folder_name=clean_name)
+    session.add(folder)
+    await session.flush()
+    return folder
+
+
+async def execute_supervisor_operations(operations: list[dict], user_id: int) -> list[dict]:
+    results: list[dict] = []
+    if not operations:
+        return results
+
+    async with session_maker() as session:
+        for idx, op in enumerate(operations):
+            op_type = str(op.get("type") or "").strip().lower()
+            if not op_type:
+                results.append({"index": idx, "status": "skipped", "reason": "缺少 type 字段"})
+                continue
+
+            normalized_type = {
+                "create_file": "create_note",
+                "write_file": "write_note",
+                "move_file": "move_note",
+            }.get(op_type, op_type)
+
+            try:
+                if normalized_type == "create_folder":
+                    folder_name = str(op.get("folder_name") or "").strip() or "未命名文件夹"
+                    if len(folder_name) > 60:
+                        folder_name = folder_name[:60]
+                    folder = await find_or_create_folder(session, user_id, folder_name)
+                    results.append(
+                        {
+                            "index": idx,
+                            "type": normalized_type,
+                            "status": "ok",
+                            "folder_id": folder.folder_id,
+                            "folder_name": folder.folder_name,
+                        }
+                    )
+                    continue
+
+                if normalized_type == "create_note":
+                    title = str(op.get("title") or "").strip() or "未命名笔记"
+                    content_md = str(op.get("content") or "")
+                    folder_name = str(op.get("folder_name") or "").strip()
+                    folder_id = None
+                    if folder_name:
+                        folder = await find_or_create_folder(session, user_id, folder_name)
+                        folder_id = folder.folder_id
+                    existed = await find_note_by_title(session, user_id, title)
+                    if existed is not None:
+                        results.append(
+                            {
+                                "index": idx,
+                                "type": normalized_type,
+                                "status": "skipped",
+                                "reason": f"同名笔记已存在：{title}",
+                                "note_id": existed.note_id,
+                            }
+                        )
+                        continue
+                    note = Note(
+                        user_id=user_id,
+                        title=title,
+                        content_md=content_md,
+                        folder_id=folder_id,
+                        note_order=await next_note_order(session, user_id, folder_id),
+                    )
+                    session.add(note)
+                    await session.flush()
+                    await sync_note_links(session, note.note_id, user_id, note.content_md)
+                    results.append(
+                        {
+                            "index": idx,
+                            "type": normalized_type,
+                            "status": "ok",
+                            "note_id": note.note_id,
+                            "title": note.title,
+                            "folder_id": note.folder_id,
+                        }
+                    )
+                    continue
+
+                if normalized_type == "write_note":
+                    note_title = str(op.get("note_title") or "").strip()
+                    note = await find_note_by_title(session, user_id, note_title)
+                    if note is None:
+                        results.append(
+                            {
+                                "index": idx,
+                                "type": normalized_type,
+                                "status": "skipped",
+                                "reason": f"未找到笔记：{note_title or '未命名'}",
+                            }
+                        )
+                        continue
+                    content = str(op.get("content") or "")
+                    write_mode = str(op.get("mode") or "replace").strip().lower()
+                    if write_mode == "append":
+                        prefix = "\n\n" if (note.content_md or "").strip() else ""
+                        note.content_md = f"{note.content_md or ''}{prefix}{content}"
+                    else:
+                        note.content_md = content
+                    await sync_note_links(session, note.note_id, user_id, note.content_md)
+                    results.append(
+                        {
+                            "index": idx,
+                            "type": normalized_type,
+                            "status": "ok",
+                            "note_id": note.note_id,
+                            "title": note.title,
+                            "mode": "append" if write_mode == "append" else "replace",
+                        }
+                    )
+                    continue
+
+                if normalized_type == "move_note":
+                    note_title = str(op.get("note_title") or "").strip()
+                    note = await find_note_by_title(session, user_id, note_title)
+                    if note is None:
+                        results.append(
+                            {
+                                "index": idx,
+                                "type": normalized_type,
+                                "status": "skipped",
+                                "reason": f"未找到笔记：{note_title or '未命名'}",
+                            }
+                        )
+                        continue
+                    target_folder_name = str(op.get("target_folder_name") or "").strip()
+                    target_folder_id = None
+                    if target_folder_name:
+                        folder = await find_or_create_folder(session, user_id, target_folder_name)
+                        target_folder_id = folder.folder_id
+                    old_folder_id = note.folder_id
+                    note.folder_id = target_folder_id
+                    note.note_order = await next_note_order(session, user_id, target_folder_id)
+                    await normalize_folder_note_order(session, user_id, old_folder_id)
+                    results.append(
+                        {
+                            "index": idx,
+                            "type": normalized_type,
+                            "status": "ok",
+                            "note_id": note.note_id,
+                            "title": note.title,
+                            "target_folder_id": note.folder_id,
+                            "target_folder_name": target_folder_name or "未分类",
+                        }
+                    )
+                    continue
+
+                results.append(
+                    {
+                        "index": idx,
+                        "type": normalized_type,
+                        "status": "skipped",
+                        "reason": f"不支持的操作类型：{op_type}",
+                    }
+                )
+            except Exception as op_error:
+                results.append(
+                    {
+                        "index": idx,
+                        "type": normalized_type,
+                        "status": "error",
+                        "reason": str(op_error),
+                    }
+                )
+
+        await session.commit()
+    return results
+
+
 @app.post("/api/agent/chat")
-async def agent_chat(payload: AgentChatRequest, _: User = Depends(get_current_user)):
+async def agent_chat(payload: AgentChatRequest, current_user: User = Depends(get_current_user)):
     client = build_openai_client()
     model_name = os.getenv("LLM_MODEL", "deepseek-chat").strip()
     system_prompt = (
@@ -1221,20 +1568,36 @@ async def agent_chat(payload: AgentChatRequest, _: User = Depends(get_current_us
     assistant_mode = (payload.assistant_mode or "dialogue").strip().lower()
     scene_mode = (payload.scene_mode or "study").strip().lower()
 
-    assistant_mode_prompt = (
-        "当前为【智能伴写】模式：优先给出结构化建议，如错别字、语病、表达优化和补充段落。"
-        if assistant_mode == "assist"
-        else "当前为【对话】模式：优先直接回答用户问题，保持自然交流。"
-    )
+    if assistant_mode == "assist":
+        assistant_mode_prompt = "当前为【智能伴写】模式：优先给出结构化建议，如错别字、语病、表达优化和补充段落。"
+    elif assistant_mode == "supervisor":
+        assistant_mode_prompt = (
+            "当前为【超管模式】：你可以基于用户指令执行文件管理操作。允许操作包括："
+            "1) 新建文件夹(create_folder)；2) 新建笔记(create_note/create_file)；"
+            "3) 写入笔记(write_note/write_file，支持 replace/append)；4) 移动笔记(move_note/move_file)。"
+            "严禁删除任何数据。"
+        )
+    else:
+        assistant_mode_prompt = "当前为【对话】模式：优先直接回答用户问题，保持自然交流。"
     scene_mode_prompt = (
         "当前为【日记】场景：语气更温和，强调情绪支持、陪伴和可执行建议。"
         if scene_mode == "diary"
         else "当前为【学习】场景：强调知识讲解、概念拆解和例子说明。"
     )
+    mode_label = (
+        "智能伴写"
+        if assistant_mode == "assist"
+        else "超管模式"
+        if assistant_mode == "supervisor"
+        else "对话模式"
+    )
     mode_snapshot_prompt = (
-        f"当前模式快照：功能模式={'智能伴写' if assistant_mode == 'assist' else '对话模式'}；"
+        f"当前模式快照：功能模式={mode_label}；"
         f"场景模式={'日记模式' if scene_mode == 'diary' else '学习模式'}。"
-        "如果用户询问“你现在是什么模式”，请在第一句话中明确复述这个快照。"
+        "如果用户询问“你现在是什么模式/当前模式/你是什么模式”，"
+        "你必须在第一句话中严格按以下格式回答："
+        f"【模式确认】功能模式：{mode_label}；场景模式：{'日记模式' if scene_mode == 'diary' else '学习模式'}。"
+        "然后再继续回答用户问题。"
     )
 
     composed_messages = [
@@ -1247,6 +1610,14 @@ async def agent_chat(payload: AgentChatRequest, _: User = Depends(get_current_us
             "content": f"当前笔记全文如下：\n{payload.current_note_content}",
         },
     ]
+    extra_context = (payload.additional_context or "").strip()
+    if extra_context:
+        composed_messages.append(
+            {
+                "role": "system",
+                "content": f"用户额外上传的文件上下文如下：\n{extra_context}",
+            }
+        )
     for msg in payload.messages:
         composed_messages.append(
             {
@@ -1257,17 +1628,65 @@ async def agent_chat(payload: AgentChatRequest, _: User = Depends(get_current_us
 
     async def event_generator() -> AsyncGenerator[str, None]:
         try:
-            stream = await client.chat.completions.create(
-                model=model_name,
-                messages=composed_messages,
-                stream=True,
-                temperature=0.7,
-            )
-            # 閺嶇绺惧ù浣哥础闁槒绶敍姘槨閹峰灝鍩屾稉鈧稉?token 鐏忚京鐝涢崚缁樺腹闁胶绮伴崜宥囶伂閿涘苯鐤勯悳鎵斥偓婊勫ⅵ鐎涙婧€閳ユ繃鏅ラ弸婧库偓?
-            async for chunk in stream:
-                delta = chunk.choices[0].delta.content if chunk.choices else None
-                if delta:
-                    yield sse_event({"type": "token", "content": delta})
+            if assistant_mode == "supervisor":
+                composed_messages.append(
+                    {
+                        "role": "system",
+                        "content": (
+                            "当你认为需要执行知识库操作时，请在回答末尾追加一个 JSON 代码块，格式严格如下：\n"
+                            "```json\n"
+                            '{"operations":[{"type":"create_folder","folder_name":"示例"}]}\n'
+                            "```\n"
+                            "可选 type: create_folder, create_note, create_file, write_note, write_file, move_note, move_file。\n"
+                            "如果无需执行操作，则不要输出 JSON 代码块。"
+                        ),
+                    }
+                )
+                completion = await client.chat.completions.create(
+                    model=model_name,
+                    messages=composed_messages,
+                    stream=False,
+                    temperature=0.4,
+                )
+                raw_text = ""
+                if completion.choices and completion.choices[0].message:
+                    raw_text = completion.choices[0].message.content or ""
+                operations = extract_supervisor_operations(raw_text)
+                execution_results = await execute_supervisor_operations(operations, current_user.user_id)
+                plain_text = strip_supervisor_ops_block(raw_text)
+                if execution_results:
+                    summary_lines = ["", "【超管执行结果】"]
+                    for item in execution_results:
+                        status = item.get("status")
+                        op_type = item.get("type", "unknown")
+                        if status == "ok":
+                            summary_lines.append(f"- ✅ {op_type} 执行成功")
+                        elif status == "skipped":
+                            summary_lines.append(f"- ⏭️ {op_type} 已跳过：{item.get('reason', '无')}")
+                        else:
+                            summary_lines.append(f"- ❌ {op_type} 执行失败：{item.get('reason', '未知错误')}")
+                    plain_text = (plain_text + "\n" + "\n".join(summary_lines)).strip()
+                if not plain_text:
+                    plain_text = "我已处理你的请求。"
+                yield sse_event({"type": "token", "content": plain_text})
+                yield sse_event(
+                    {
+                        "type": "supervisor_ops",
+                        "results": execution_results,
+                        "applied": any(item.get("status") == "ok" for item in execution_results),
+                    }
+                )
+            else:
+                stream = await client.chat.completions.create(
+                    model=model_name,
+                    messages=composed_messages,
+                    stream=True,
+                    temperature=0.7,
+                )
+                async for chunk in stream:
+                    delta = chunk.choices[0].delta.content if chunk.choices else None
+                    if delta:
+                        yield sse_event({"type": "token", "content": delta})
             yield sse_event({"type": "done"})
         except Exception as error:
             yield sse_event({"type": "error", "content": str(error)})
@@ -1480,7 +1899,8 @@ async def augment_note(payload: NoteAugmentRequest, _: User = Depends(get_curren
         f"{scene_hint}\n"
         f"{prompt_hint}\n\n"
         f"笔记标题：{note_title or '未命名笔记'}\n"
-        f"笔记正文：\n{content}"
+        f"笔记正文：\n{content}\n\n"
+        f"用户上传的额外上下文：\n{(payload.additional_context or '').strip() or '无'}"
     )
 
     try:

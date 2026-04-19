@@ -20,3 +20,149 @@ html[data-theme='light'] #app {
   background: rgb(244 244 245);
   color: rgb(24 24 27);
 }
+
+/* 全局滚动条主题适配（暗色不再出现亮白轨道） */
+* {
+  scrollbar-width: thin;
+}
+
+html[data-theme='dark'] * {
+  scrollbar-color: rgb(82 82 91) rgb(24 24 27);
+}
+
+html[data-theme='light'] * {
+  scrollbar-color: rgb(161 161 170) rgb(228 228 231);
+}
+
+html[data-theme='dark'] *::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+html[data-theme='dark'] *::-webkit-scrollbar-track {
+  background: rgb(24 24 27);
+}
+
+html[data-theme='dark'] *::-webkit-scrollbar-thumb {
+  background: rgb(82 82 91);
+  border-radius: 8px;
+  border: 2px solid rgb(24 24 27);
+}
+
+html[data-theme='dark'] *::-webkit-scrollbar-thumb:hover {
+  background: rgb(113 113 122);
+}
+
+html[data-theme='light'] *::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+html[data-theme='light'] *::-webkit-scrollbar-track {
+  background: rgb(228 228 231);
+}
+
+html[data-theme='light'] *::-webkit-scrollbar-thumb {
+  background: rgb(161 161 170);
+  border-radius: 8px;
+  border: 2px solid rgb(228 228 231);
+}
+
+html[data-theme='light'] *::-webkit-scrollbar-thumb:hover {
+  background: rgb(113 113 122);
+}
+
+/* ====================================================
+   亮色模式终极视觉适配 (修复代码块、按钮、行内代码)
+   ==================================================== */
+
+/* 1. 彻底修复代码块发黑：强制浅灰底、黑字，仿知乎/GitHub风格 */
+html[data-theme='light'] .editor-host pre,
+html[data-theme='light'] .markdown-content pre,
+html[data-theme='light'] .chat-markdown pre {
+  background-color: #f8fafc !important;
+  color: #111827 !important;
+  border: 1px solid #e2e8f0 !important;
+}
+
+/* 2. 清理代码块内部 span(语法高亮) 的暗色残余 */
+html[data-theme='light'] .editor-host pre *,
+html[data-theme='light'] .markdown-content pre *,
+html[data-theme='light'] .chat-markdown pre *,
+html[data-theme='light'] .markdown-content .hljs,
+html[data-theme='light'] .chat-markdown .hljs {
+  background-color: transparent !important;
+  color: #111827 !important;
+  -webkit-text-fill-color: initial !important;
+}
+
+/* 3. 修复行内代码（词语两边的单反引号代码）变成一团黑的问题 */
+html[data-theme='light'] .editor-host code:not(pre code),
+html[data-theme='light'] .markdown-content code:not(pre code),
+html[data-theme='light'] .chat-markdown code:not(pre code) {
+  background-color: #e5e7eb !important;
+  color: #111827 !important;
+  padding: 0.15rem 0.3rem !important;
+  border-radius: 4px !important;
+}
+
+/* 4. 修复亮色模式下按钮文字变黑的问题 */
+/* 既然带有背景色的按钮本身使用了 Tailwind 的 text-white，直接在这里强制白字即可 */
+html[data-theme='light'] .text-white {
+  color: #ffffff !important;
+}
+
+/* 5. 修复顶部“显示模式” (编辑/分屏/预览) 未选中按钮的颜色，让其更柔和 */
+html[data-theme='light'] button.border.border-zinc-300.bg-white.text-zinc-800 {
+  color: #52525b !important;
+  border-color: #d4d4d8 !important;
+}
+
+/* ====================================================
+   暗色模式终极视觉适配 (修复编辑器发黑问题)
+   ==================================================== */
+
+/* 1. 强制 Vditor 编辑器及 Markdown 渲染区基础文字为浅灰白色 */
+html[data-theme='dark'] .editor-host,
+html[data-theme='dark'] .editor-host .vditor,
+html[data-theme='dark'] .editor-host .vditor-reset,
+html[data-theme='dark'] .editor-host .vditor-ir__node,
+html[data-theme='dark'] .markdown-content,
+html[data-theme='dark'] .markdown-content .vditor-reset {
+  color: #e4e4e7 !important; /* Tailwind 的 text-zinc-200 */
+}
+
+/* 2. 穿透覆盖 Vditor 内部默认的深色标签（段落、标题、列表等） */
+html[data-theme='dark'] .editor-host .vditor-reset p,
+html[data-theme='dark'] .editor-host .vditor-reset h1,
+html[data-theme='dark'] .editor-host .vditor-reset h2,
+html[data-theme='dark'] .editor-host .vditor-reset h3,
+html[data-theme='dark'] .editor-host .vditor-reset h4,
+html[data-theme='dark'] .editor-host .vditor-reset h5,
+html[data-theme='dark'] .editor-host .vditor-reset h6,
+html[data-theme='dark'] .editor-host .vditor-reset li,
+html[data-theme='dark'] .editor-host .vditor-reset blockquote,
+html[data-theme='dark'] .editor-host .vditor-ir pre.vditor-reset,
+html[data-theme='dark'] .markdown-content .vditor-reset p,
+html[data-theme='dark'] .markdown-content .vditor-reset h1,
+html[data-theme='dark'] .markdown-content .vditor-reset h2,
+html[data-theme='dark'] .markdown-content .vditor-reset h3,
+html[data-theme='dark'] .markdown-content .vditor-reset h4,
+html[data-theme='dark'] .markdown-content .vditor-reset h5,
+html[data-theme='dark'] .markdown-content .vditor-reset h6,
+html[data-theme='dark'] .markdown-content .vditor-reset li {
+  color: #e4e4e7 !important;
+}
+
+/* 3. 修复暗色模式下的光标不可见问题 */
+html[data-theme='dark'] .editor-host .vditor-ir__caret {
+  border-color: #e4e4e7 !important;
+}
+
+/* 4. 优化暗色模式下代码块的层次感（深灰底色，与纯黑背景区分） */
+html[data-theme='dark'] .editor-host pre,
+html[data-theme='dark'] .markdown-content pre,
+html[data-theme='dark'] .chat-markdown pre {
+  background-color: #18181b !important; /* Tailwind 的 zinc-900 */
+  border: 1px solid #27272a !important; /* Tailwind 的 zinc-800 */
+}

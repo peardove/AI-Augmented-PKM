@@ -80,6 +80,8 @@ class NoteChatSession(Base):
     note_id: Mapped[int] = mapped_column(ForeignKey("notes.note_id"), index=True)
     user_id: Mapped[int] = mapped_column(index=True)
     session_title: Mapped[str] = mapped_column(String(120), default="新会话")
+    assistant_mode: Mapped[str] = mapped_column(String(20), default="dialogue")
+    scene_mode: Mapped[str] = mapped_column(String(20), default="study")
     created_at: Mapped[str] = mapped_column(DateTime, server_default=func.now())
     updated_at: Mapped[str] = mapped_column(
         DateTime,
@@ -173,6 +175,24 @@ async def init_db(engine: AsyncEngine) -> None:
                 await conn.execute(text("CREATE INDEX idx_notes_note_order ON notes(note_order)"))
             except Exception:
                 pass
+
+    # 兼容已存在旧表：如果 note_chat_sessions 里还没有 assistant_mode 字段，则自动补齐。
+    async with engine.begin() as conn:
+        result = await conn.execute(text("SHOW COLUMNS FROM note_chat_sessions LIKE 'assistant_mode'"))
+        column = result.first()
+        if column is None:
+            await conn.execute(
+                text("ALTER TABLE note_chat_sessions ADD COLUMN assistant_mode VARCHAR(20) NOT NULL DEFAULT 'dialogue'")
+            )
+
+    # 兼容已存在旧表：如果 note_chat_sessions 里还没有 scene_mode 字段，则自动补齐。
+    async with engine.begin() as conn:
+        result = await conn.execute(text("SHOW COLUMNS FROM note_chat_sessions LIKE 'scene_mode'"))
+        column = result.first()
+        if column is None:
+            await conn.execute(
+                text("ALTER TABLE note_chat_sessions ADD COLUMN scene_mode VARCHAR(20) NOT NULL DEFAULT 'study'")
+            )
 
 
 async def ensure_default_user(session: AsyncSession) -> None:
