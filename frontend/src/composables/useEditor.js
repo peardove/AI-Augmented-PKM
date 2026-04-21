@@ -26,6 +26,10 @@ export const editorViewMode = ref('split')
 let vditorEditor = null
 let syncingFromVditor = false
 
+export function isVditorActive() {
+  return !!vditorEditor
+}
+
 export function toWikiMarkdown(source) {
   return source.replace(/\[\[([^\[\]\n]+?)\]\]/g, (_, rawTitle) => {
     const title = String(rawTitle || '').trim()
