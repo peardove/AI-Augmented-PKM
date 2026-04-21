@@ -166,7 +166,12 @@ import {
   buildRagLinkBlock,
   clearPendingSupplement,
   clearRagRecommendResult,
+  confirmBuildRagLinks,
+  confirmKeepSupplement,
+  discardSupplement,
   pendingSupplement,
+  recommendRelatedNotes,
+  rejectBuildRagLinks,
   ragLinkConfirmVisible,
   ragRecommendText,
   ragRecommendedNotes,
@@ -227,8 +232,6 @@ registerPostLogoutHook(() => {
   chatSessions.value = []
   activeSessionId.value = null
   chatMessages.value = defaultChatMessages()
-  clearPendingSupplement()
-  clearRagRecommendResult()
   clearContextFiles()
 })
 
@@ -246,8 +249,6 @@ registerPostFolderDeleteHook(async (folder) => {
 })
 
 registerPostNoteOpenHook(async (note) => {
-  clearPendingSupplement()
-  clearRagRecommendResult()
   await nextTick()
   autoResizeEditorTextarea()
   await loadChatSessions(note.note_id)
@@ -257,73 +258,8 @@ registerPostNoteDeleteHook(() => {
   chatSessions.value = []
   activeSessionId.value = null
   chatMessages.value = defaultChatMessages()
-  clearPendingSupplement()
-  clearRagRecommendResult()
 })
 
-
-async function recommendRelatedNotes() {
-  if (!activeNoteId.value) {
-    ragRecommendText.value = '请先选择一篇笔记'
-    return
-  }
-  if (!String(contentInput.value || '').trim()) {
-    ragRecommendedNotes.value = []
-    ragRecommendText.value = '当前笔记内容为空，无法推荐'
-    return
-  }
-
-  ragRecommending.value = true
-  ragRecommendText.value = '正在检索相关文章...'
-  try {
-    const res = await apiFetch('/api/rag/recommend-related', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        note_id: activeNoteId.value,
-        note_title: titleInput.value || '',
-        note_content: contentInput.value || '',
-        similarity_threshold: 0.75,
-        max_results: 3,
-      }),
-    })
-    const data = await res.json().catch(() => ({}))
-    if (!res.ok) {
-      throw new Error(data.detail || `HTTP ${res.status}`)
-    }
-    ragRecommendedNotes.value = Array.isArray(data.related_notes) ? data.related_notes : []
-    ragRecommendText.value = String(data.message || '检索完成')
-    ragLinkConfirmVisible.value = ragRecommendedNotes.value.length > 0
-  } catch (error) {
-    ragRecommendedNotes.value = []
-    ragRecommendText.value = `检索失败：${error.message}`
-    ragLinkConfirmVisible.value = false
-  } finally {
-    ragRecommending.value = false
-  }
-}
-
-function rejectBuildRagLinks() {
-  ragLinkConfirmVisible.value = false
-}
-
-async function confirmBuildRagLinks() {
-  if (!ragRecommendedNotes.value.length) {
-    ragLinkConfirmVisible.value = false
-    return
-  }
-
-  const cleanContent = stripExistingRagLinkBlock(contentInput.value)
-  const block = buildRagLinkBlock(ragRecommendedNotes.value)
-  contentInput.value = `${cleanContent}\n\n${block}`.trim()
-  ragLinkConfirmVisible.value = false
-  saveText.value = '已追加关联区块，正在保存...'
-  await nextTick()
-  autoResizeEditorTextarea()
-  await saveCurrentNote()
-}
 
 function disposeGraphChart() {
   if (graphChart) {
@@ -441,26 +377,6 @@ async function openGraph() {
     }
     initGraphChart()
   }
-}
-
-function confirmKeepSupplement() {
-  if (!pendingSupplement.value) {
-    return
-  }
-  pendingSupplement.value = null
-  chatStatus.value = '已保留 AI 补充（记得手动保存）'
-}
-
-async function discardSupplement() {
-  if (!pendingSupplement.value) {
-    return
-  }
-  contentInput.value = pendingSupplement.value.previousContent || ''
-  pendingSupplement.value = null
-  saveText.value = '已撤销 AI 补充（未保存）'
-  chatStatus.value = '已撤销本次补充'
-  await nextTick()
-  autoResizeEditorTextarea()
 }
 
 function clamp(value, min, max) {
