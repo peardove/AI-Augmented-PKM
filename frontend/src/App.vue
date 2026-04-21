@@ -50,6 +50,7 @@ import {
 } from './composables/useFolders'
 import {
   activeNoteId,
+  cancelNoteSearchTimer,
   contentInput,
   createNote,
   createNoteInFolderByContext,
@@ -194,15 +195,19 @@ import {
   runTypoProofread,
   typoIssues,
 } from './composables/useProofread'
+import {
+  closeGraph,
+  disposeGraphChart,
+  graphContainerRef,
+  graphEdges,
+  graphLoading,
+  graphNodes,
+  graphVisible,
+  openGraph,
+} from './composables/useGraph'
 
 const sessionListExpanded = ref(false)
 const aiToolboxExpanded = ref(true)
-const graphVisible = ref(false)
-const graphLoading = ref(false)
-const graphNodes = ref([])
-const graphEdges = ref([])
-const graphContainerRef = ref(null)
-let graphChart = null
 const leftPaneWidth = ref(288)
 const rightPaneWidth = ref(384)
 const leftPaneCollapsed = ref(false)
@@ -260,124 +265,6 @@ registerPostNoteDeleteHook(() => {
   chatMessages.value = defaultChatMessages()
 })
 
-
-function disposeGraphChart() {
-  if (graphChart) {
-    try {
-      graphChart.dispose()
-    } catch {
-      // ignore
-    }
-    graphChart = null
-  }
-}
-
-function closeGraph() {
-  graphVisible.value = false
-  disposeGraphChart()
-}
-
-function initGraphChart() {
-  if (!graphContainerRef.value) {
-    return
-  }
-  disposeGraphChart()
-  graphChart = echarts.init(graphContainerRef.value)
-
-  const nodeData = (graphNodes.value || []).map((n) => ({
-    id: String(n.note_id),
-    name: n.title,
-  }))
-
-  const linkData = (graphEdges.value || []).map((e) => ({
-    source: String(e.source_note_id),
-    target: String(e.target_note_id),
-  }))
-
-  const option = {
-    backgroundColor: 'transparent',
-    tooltip: {
-      formatter: (p) => {
-        if (p?.dataType === 'node') {
-          const title = p?.data?.name || ''
-          return `笔记：${title}`
-        }
-        return ''
-      },
-    },
-    series: [
-      {
-        type: 'graph',
-        layout: 'force',
-        roam: true,
-        draggable: true,
-        symbolSize: 26,
-        edgeSymbol: ['none', 'none'],
-        label: {
-          show: true,
-          color: '#e4e4e7',
-          formatter: '{b}',
-        },
-        force: {
-          repulsion: 220,
-          gravity: 0.15,
-          edgeLength: 120,
-        },
-        data: nodeData,
-        links: linkData,
-      },
-    ],
-  }
-
-  graphChart.setOption(option)
-
-  graphChart.off('click')
-  graphChart.on('click', (params) => {
-    if (params?.dataType !== 'node') {
-      return
-    }
-    const nodeId = params?.data?.id
-    if (!nodeId) {
-      return
-    }
-    closeGraph()
-    openNote(Number(nodeId))
-  })
-}
-
-async function openGraph() {
-  if (graphVisible.value) {
-    return
-  }
-
-  graphLoading.value = true
-  graphVisible.value = true
-  graphNodes.value = []
-  graphEdges.value = []
-
-  try {
-    const res = await apiFetch('/api/graph/links')
-    if (!res.ok) {
-      throw new Error(`HTTP ${res.status}`)
-    }
-    const data = await res.json().catch(() => ({}))
-    graphNodes.value = Array.isArray(data.nodes) ? data.nodes : []
-    graphEdges.value = Array.isArray(data.edges) ? data.edges : []
-  } catch (error) {
-    graphVisible.value = false
-    disposeGraphChart()
-
-    return
-  } finally {
-    graphLoading.value = false
-    await nextTick()
-    // 如果没有关系数据，模板只展示“暂无关系数据”，避免黑屏。
-    if (graphNodes.value.length === 0) {
-      return
-    }
-    initGraphChart()
-  }
-}
 
 function clamp(value, min, max) {
   return Math.min(Math.max(value, min), max)
@@ -489,10 +376,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   window.removeEventListener('click', closeFolderContextMenu)
   endResize()
-  if (noteSearchTimer) {
-    clearTimeout(noteSearchTimer)
-    noteSearchTimer = null
-  }
+  cancelNoteSearchTimer()
   destroyVditorEditor()
   disposeGraphChart()
 })

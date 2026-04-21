@@ -102,6 +102,13 @@ export function runNoteSearchDebounced() {
   }, 250)
 }
 
+export function cancelNoteSearchTimer() {
+  if (noteSearchTimer) {
+    clearTimeout(noteSearchTimer)
+    noteSearchTimer = null
+  }
+}
+
 export async function executeNoteSearch() {
   const keyword = String(noteSearchKeyword.value || '').trim()
   if (!keyword) {
