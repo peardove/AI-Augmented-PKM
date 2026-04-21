@@ -51,28 +51,50 @@ import {
   renameFolder,
   toggleFolderExpanded,
 } from './composables/useFolders'
+import {
+  activeNoteId,
+  contentInput,
+  createNote,
+  createNoteInFolderByContext,
+  deleteCurrentNote,
+  displayedFolders,
+  dragOverFolderId,
+  dragOverNoteId,
+  draggingNoteId,
+  handleNoteDragEnd,
+  handleNoteDragStart,
+  incomingLinks,
+  loadNoteLinks,
+  loadNotes,
+  loadingNotes,
+  markDragOverFolder,
+  markDragOverNote,
+  noteContentSearchCache,
+  noteFolderId,
+  noteMatchesSearch,
+  noteSearchActive,
+  noteSearchKeyword,
+  noteSearchLoading,
+  noteSearchMatchedIds,
+  notes,
+  notesInFolder,
+  openNote,
+  outgoingLinks,
+  registerPostNoteDeleteHook,
+  registerPostNoteOpenHook,
+  reorderNoteTo,
+  runNoteSearchDebounced,
+  saveCurrentNote,
+  saveText,
+  titleInput,
+  uncategorizedNotes,
+} from './composables/useNotes'
 
 const uiTheme = ref(localStorage.getItem('pkm_theme') || 'dark')
-const notes = ref([])
-const noteSearchKeyword = ref('')
-const noteSearchLoading = ref(false)
-const noteSearchMatchedIds = ref(new Set())
-const noteContentSearchCache = ref({})
-const outgoingLinks = ref([])
-const incomingLinks = ref([])
 const editorTextareaRef = ref(null)
 const editorPreviewRef = ref(null)
 const vditorEditorRef = ref(null)
-const activeNoteId = ref(null)
-const noteFolderId = ref(null)
-const draggingNoteId = ref(null)
-const dragOverFolderId = ref(null)
-const dragOverNoteId = ref(null)
-const titleInput = ref('')
-const contentInput = ref('')
-const saveText = ref('未保存')
 const editorViewMode = ref('split')
-const loadingNotes = ref(false)
 const chatSessions = ref([])
 const createdSessionModeOverrides = ref({})
 const activeSessionId = ref(null)
@@ -111,8 +133,6 @@ const graphContainerRef = ref(null)
 let graphChart = null
 let vditorEditor = null
 let syncingFromVditor = false
-let noteSearchTimer = null
-let noteSearchSeq = 0
 const chatListRef = ref(null)
 const autoScrollEnabled = ref(true)
 const chatMessages = ref(defaultChatMessages())
@@ -342,6 +362,24 @@ registerPostFolderDeleteHook(async (folder) => {
   await loadNotes()
 })
 
+registerPostNoteOpenHook(async (note) => {
+  clearPendingSupplement()
+  clearRagRecommendResult()
+  clearTypoIssues()
+  await nextTick()
+  autoResizeEditorTextarea()
+  await loadChatSessions(note.note_id)
+})
+
+registerPostNoteDeleteHook(() => {
+  chatSessions.value = []
+  activeSessionId.value = null
+  chatMessages.value = defaultChatMessages()
+  clearPendingSupplement()
+  clearRagRecommendResult()
+  clearTypoIssues()
+})
+
 function triggerContextFileUpload() {
   contextFileInputRef.value?.click()
 }
@@ -438,357 +476,6 @@ async function handleContextFileChange(event) {
     if (event?.target) {
       event.target.value = ''
     }
-  }
-}
-
-function noteSearchActive() {
-  return !!String(noteSearchKeyword.value || '').trim()
-}
-
-function noteMatchesSearch(item) {
-  if (!noteSearchActive()) {
-    return true
-  }
-  return noteSearchMatchedIds.value.has(item.note_id)
-}
-
-function displayedFolders() {
-  if (!noteSearchActive()) {
-    return folders.value
-  }
-  return folders.value.filter((folder) => notesInFolder(folder.folder_id).length > 0)
-}
-
-function notesInFolder(folderId, applySearch = true) {
-  return notes.value.filter(
-    (item) => Number(item.folder_id || 0) === Number(folderId) && (!applySearch || noteMatchesSearch(item))
-  )
-}
-
-function uncategorizedNotes(applySearch = true) {
-  return notes.value.filter((item) => item.folder_id == null && (!applySearch || noteMatchesSearch(item)))
-}
-
-function runNoteSearchDebounced() {
-  if (noteSearchTimer) {
-    clearTimeout(noteSearchTimer)
-  }
-  noteSearchTimer = setTimeout(() => {
-    executeNoteSearch()
-  }, 250)
-}
-
-async function executeNoteSearch() {
-  const keyword = String(noteSearchKeyword.value || '').trim()
-  if (!keyword) {
-    noteSearchLoading.value = false
-    noteSearchMatchedIds.value = new Set()
-    return
-  }
-  noteSearchLoading.value = true
-  const seq = ++noteSearchSeq
-  const keywordLower = keyword.toLowerCase()
-  try {
-    let ids = []
-    const res = await apiFetch(`/api/notes/search?q=${encodeURIComponent(keyword)}`)
-    if (res.ok) {
-      const data = await res.json().catch(() => ({}))
-      ids = Array.isArray(data.note_ids) ? data.note_ids.map((x) => Number(x)) : []
-    }
-
-    // 兜底：后端不可用/未重启/返回为空时，自动降级到前端本地搜索（标题 + 正文缓存）。
-    if (!res.ok || ids.length === 0) {
-      for (const note of notes.value) {
-        if (seq !== noteSearchSeq) {
-          return
-        }
-        const title = String(note.title || '').toLowerCase()
-        if (title.includes(keywordLower)) {
-          ids.push(Number(note.note_id))
-          continue
-        }
-        const cached = String(noteContentSearchCache.value[note.note_id] || '').toLowerCase()
-        if (cached) {
-          if (cached.includes(keywordLower)) {
-            ids.push(Number(note.note_id))
-          }
-          continue
-        }
-        try {
-          const noteRes = await apiFetch(`/api/notes/${note.note_id}`)
-          if (!noteRes.ok) {
-            continue
-          }
-          const noteData = await noteRes.json().catch(() => ({}))
-          const content = String(noteData.content_md || '')
-          noteContentSearchCache.value[note.note_id] = content
-          if (content.toLowerCase().includes(keywordLower)) {
-            ids.push(Number(note.note_id))
-          }
-        } catch {
-          // ignore per-note failure
-        }
-      }
-    }
-
-    // 当前打开且未保存的笔记也纳入结果，避免“明明看得到却搜不到”。
-    if (activeNoteId.value) {
-      const currentTitle = String(titleInput.value || '').toLowerCase()
-      const currentContent = String(contentInput.value || '').toLowerCase()
-      if (currentTitle.includes(keywordLower) || currentContent.includes(keywordLower)) {
-        ids.push(Number(activeNoteId.value))
-      }
-    }
-
-    if (seq !== noteSearchSeq) {
-      return
-    }
-    noteSearchMatchedIds.value = new Set(ids)
-  } catch {
-    if (seq !== noteSearchSeq) {
-      return
-    }
-    noteSearchMatchedIds.value = new Set()
-  } finally {
-    if (seq === noteSearchSeq) {
-      noteSearchLoading.value = false
-    }
-  }
-}
-
-function handleNoteDragStart(note, event) {
-  draggingNoteId.value = note.note_id
-  if (event?.dataTransfer) {
-    event.dataTransfer.effectAllowed = 'move'
-    event.dataTransfer.setData('text/plain', String(note.note_id))
-  }
-}
-
-function handleNoteDragEnd() {
-  draggingNoteId.value = null
-  dragOverFolderId.value = null
-  dragOverNoteId.value = null
-}
-
-function markDragOverFolder(folderId) {
-  if (!draggingNoteId.value) {
-    return
-  }
-  dragOverFolderId.value = folderId
-  dragOverNoteId.value = null
-}
-
-function markDragOverNote(folderId, noteId) {
-  if (!draggingNoteId.value) {
-    return
-  }
-  dragOverFolderId.value = folderId
-  dragOverNoteId.value = noteId
-}
-
-async function reorderNoteTo(targetFolderId, beforeNoteId = null) {
-  if (!draggingNoteId.value) {
-    return
-  }
-  const movingId = draggingNoteId.value
-  draggingNoteId.value = null
-  dragOverFolderId.value = null
-  dragOverNoteId.value = null
-  try {
-    const res = await apiFetch('/api/notes/reorder', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        note_id: movingId,
-        target_folder_id: targetFolderId,
-        before_note_id: beforeNoteId,
-      }),
-    })
-    const data = await res.json().catch(() => ({}))
-    if (!res.ok) {
-      throw new Error(data.detail || `HTTP ${res.status}`)
-    }
-    await loadNotes()
-    if (activeNoteId.value) {
-      const activeExists = notes.value.some((item) => item.note_id === activeNoteId.value)
-      if (!activeExists) {
-        activeNoteId.value = null
-      }
-    }
-  } catch (error) {
-    saveText.value = `拖拽排序失败：${error.message}`
-  }
-}
-
-async function loadNotes() {
-  loadingNotes.value = true
-  try {
-    const res = await apiFetch('/api/notes')
-    if (!res.ok) {
-      throw new Error(`HTTP ${res.status}`)
-    }
-    notes.value = await res.json()
-    const validIds = new Set(notes.value.map((item) => Number(item.note_id)))
-    const nextCache = {}
-    Object.keys(noteContentSearchCache.value).forEach((key) => {
-      const id = Number(key)
-      if (validIds.has(id)) {
-        nextCache[id] = noteContentSearchCache.value[key]
-      }
-    })
-    noteContentSearchCache.value = nextCache
-    if (notes.value.length > 0 && !activeNoteId.value) {
-      await openNote(notes.value[0].note_id)
-    }
-  } catch (error) {
-    console.error(error)
-  } finally {
-    loadingNotes.value = false
-  }
-}
-
-async function openNote(noteId) {
-  try {
-    const res = await apiFetch(`/api/notes/${noteId}`)
-    if (!res.ok) {
-      throw new Error(`HTTP ${res.status}`)
-    }
-    const note = await res.json()
-    activeNoteId.value = note.note_id
-    noteFolderId.value = note.folder_id ?? null
-    titleInput.value = note.title
-    contentInput.value = note.content_md
-    saveText.value = '已加载'
-    clearPendingSupplement()
-    clearRagRecommendResult()
-    clearTypoIssues()
-    await nextTick()
-    autoResizeEditorTextarea()
-    await loadNoteLinks(note.note_id)
-    await loadChatSessions(note.note_id)
-  } catch (error) {
-    saveText.value = `加载失败：${error.message}`
-  }
-}
-
-async function createNote(targetFolderId = undefined) {
-  try {
-    const folderId = targetFolderId !== undefined ? targetFolderId : noteFolderId.value
-    const res = await apiFetch('/api/notes', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        title: '未命名笔记',
-        content_md: '',
-        folder_id: folderId || null,
-      }),
-    })
-    if (!res.ok) {
-      throw new Error(`HTTP ${res.status}`)
-    }
-    const note = await res.json()
-    clearPendingSupplement()
-    clearRagRecommendResult()
-    clearTypoIssues()
-    await loadNotes()
-    await openNote(note.note_id)
-    await nextTick()
-    autoResizeEditorTextarea()
-  } catch (error) {
-    saveText.value = `新建失败：${error.message}`
-  }
-}
-
-async function createNoteInFolderByContext() {
-  if (!folderContextMenu.value.folderId) {
-    return
-  }
-  const folderId = folderContextMenu.value.folderId
-  closeFolderContextMenu()
-  await createNote(folderId)
-}
-
-async function saveCurrentNote() {
-  if (!activeNoteId.value) {
-    saveText.value = '请先新建或选择一篇笔记'
-    return
-  }
-
-  saveText.value = '保存中...'
-  try {
-    const res = await apiFetch(`/api/notes/${activeNoteId.value}`, {
-      method: 'PUT',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        title: titleInput.value,
-        content_md: contentInput.value,
-        folder_id: noteFolderId.value || null,
-      }),
-    })
-    if (!res.ok) {
-      throw new Error(`HTTP ${res.status}`)
-    }
-    saveText.value = '保存成功'
-    await loadNoteLinks(activeNoteId.value)
-    await loadNotes()
-  } catch (error) {
-    saveText.value = `保存失败：${error.message}`
-  }
-}
-
-async function deleteCurrentNote() {
-  if (!activeNoteId.value) {
-    saveText.value = '没有可删除的笔记'
-    return
-  }
-
-  try {
-    const res = await apiFetch(`/api/notes/${activeNoteId.value}`, {
-      method: 'DELETE',
-    })
-    if (!res.ok) {
-      throw new Error(`HTTP ${res.status}`)
-    }
-    activeNoteId.value = null
-    noteFolderId.value = null
-    titleInput.value = ''
-    contentInput.value = ''
-    outgoingLinks.value = []
-    incomingLinks.value = []
-    chatSessions.value = []
-    activeSessionId.value = null
-    chatMessages.value = defaultChatMessages()
-    clearPendingSupplement()
-    clearRagRecommendResult()
-    clearTypoIssues()
-    saveText.value = '删除成功'
-    await loadNotes()
-  } catch (error) {
-    saveText.value = `删除失败：${error.message}`
-  }
-}
-
-async function loadNoteLinks(noteId) {
-  if (!noteId) {
-    outgoingLinks.value = []
-    incomingLinks.value = []
-    return
-  }
-  try {
-    const res = await apiFetch(`/api/notes/${noteId}/links`)
-    if (!res.ok) {
-      throw new Error(`HTTP ${res.status}`)
-    }
-    const data = await res.json()
-    outgoingLinks.value = Array.isArray(data.outgoing) ? data.outgoing : []
-    incomingLinks.value = Array.isArray(data.incoming) ? data.incoming : []
-  } catch (error) {
-    outgoingLinks.value = []
-    incomingLinks.value = []
   }
 }
 
