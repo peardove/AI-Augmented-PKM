@@ -6,7 +6,7 @@ import * as echarts from 'echarts'
 import Vditor from 'vditor'
 import 'vditor/dist/index.css'
 
-const apiBase = 'https://13a5b776.r23.cpolar.top'
+const apiBase = 'http://127.0.0.1:8001'
 const authToken = ref(localStorage.getItem('pkm_token') || '')
 const uiTheme = ref(localStorage.getItem('pkm_theme') || 'dark')
 const authUser = ref(null)
@@ -20,6 +20,7 @@ const authError = ref('')
 const healthText = ref('检测中...')
 const dbText = ref('未检测')
 const folders = ref([])
+const expandedFolders = ref({})
 const notes = ref([])
 const noteSearchKeyword = ref('')
 const noteSearchLoading = ref(false)
@@ -662,6 +663,14 @@ function notesInFolder(folderId, applySearch = true) {
 
 function uncategorizedNotes(applySearch = true) {
   return notes.value.filter((item) => item.folder_id == null && (!applySearch || noteMatchesSearch(item)))
+}
+
+function isFolderExpanded(folderId) {
+  return expandedFolders.value[folderId] !== false
+}
+
+function toggleFolderExpanded(folderId) {
+  expandedFolders.value[folderId] = !isFolderExpanded(folderId)
 }
 
 function runNoteSearchDebounced() {
@@ -2413,7 +2422,14 @@ onBeforeUnmount(() => {
             @drop="reorderNoteTo(folder.folder_id, null)"
           >
             <div class="mb-2 flex items-center justify-between gap-2">
-              <div class="truncate font-semibold" :title="folder.folder_name">📁 {{ folder.folder_name }}</div>
+              <button
+                class="flex min-w-0 items-center gap-1 truncate text-left font-semibold"
+                :title="folder.folder_name"
+                @click.stop="toggleFolderExpanded(folder.folder_id)"
+              >
+                <span class="text-[10px]">{{ isFolderExpanded(folder.folder_id) ? '▼' : '▶' }}</span>
+                <span class="truncate">📁 {{ folder.folder_name }}</span>
+              </button>
               <div class="flex shrink-0 items-center gap-1">
                 <button
                   class="rounded px-2 py-0.5 text-[10px]"
@@ -2431,7 +2447,7 @@ onBeforeUnmount(() => {
                 </button>
               </div>
             </div>
-            <ul class="space-y-1">
+            <ul v-show="isFolderExpanded(folder.folder_id)" class="space-y-1">
               <li
                 v-for="note in notesInFolder(folder.folder_id)"
                 :key="note.note_id"
@@ -3013,7 +3029,19 @@ onBeforeUnmount(() => {
               "
             >
               <span class="mr-1 font-semibold">{{ msg.role === 'user' ? '你' : 'AI' }}:</span>
-              <div class="markdown-content chat-markdown mt-1" v-html="renderMarkdown(msg.content, false)"></div>
+              <div
+                v-if="msg.role === 'assistant' && !String(msg.content || '').trim() && isStreaming && idx === chatMessages.length - 1"
+                class="mt-1 inline-flex items-center gap-2 text-[12px]"
+                :class="uiTheme === 'dark' ? 'text-zinc-300' : 'text-zinc-700'"
+              >
+                <span>深度思考中</span>
+                <span class="thinking-dots">
+                  <span></span>
+                  <span></span>
+                  <span></span>
+                </span>
+              </div>
+              <div v-else class="markdown-content chat-markdown mt-1" v-html="renderMarkdown(msg.content, false)"></div>
             </div>
           </div>
           <div class="relative mb-2">
@@ -3294,5 +3322,41 @@ onBeforeUnmount(() => {
 
 .chat-markdown:deep(p:first-child) {
   margin-top: 0;
+}
+
+.thinking-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.thinking-dots span {
+  width: 5px;
+  height: 5px;
+  border-radius: 9999px;
+  background: currentColor;
+  opacity: 0.35;
+  animation: thinking-bounce 1.2s infinite ease-in-out;
+}
+
+.thinking-dots span:nth-child(2) {
+  animation-delay: 0.15s;
+}
+
+.thinking-dots span:nth-child(3) {
+  animation-delay: 0.3s;
+}
+
+@keyframes thinking-bounce {
+  0%,
+  80%,
+  100% {
+    transform: translateY(0);
+    opacity: 0.35;
+  }
+  40% {
+    transform: translateY(-2px);
+    opacity: 1;
+  }
 }
 </style>

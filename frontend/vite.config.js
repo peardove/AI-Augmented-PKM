@@ -6,6 +6,6 @@ import tailwindcss from '@tailwindcss/vite'
 export default defineConfig({
   plugins: [vue(), tailwindcss()],
   server: {
-    allowedHosts: ['5f146809.r3.cpolar.cn', '.cpolar.cn', '.cpolar.top'],
+    allowedHosts: ['5b6408e.r3.cpolar.cn', '.cpolar.cn', '.cpolar.top'],
   },
 })
