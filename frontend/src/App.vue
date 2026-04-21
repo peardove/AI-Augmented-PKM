@@ -10,20 +10,34 @@ import {
   apiFetch,
   authHeaders,
   authToken,
-  registerUnauthorizedHandler,
 } from './api/http'
+import {
+  authError,
+  authMode,
+  authNickname,
+  authPassword,
+  authStatus,
+  authUser,
+  authUsername,
+  changeNickname,
+  changePassword,
+  checkDb,
+  checkHealth,
+  currentAvatarText,
+  currentDisplayName,
+  dbText,
+  healthText,
+  loadCurrentUser,
+  logout,
+  registerPostLoginHook,
+  registerPostLogoutHook,
+  submitAuth,
+  toggleAuthMode,
+  toggleUserMenu,
+  userMenuOpen,
+} from './composables/useAuth'
 
 const uiTheme = ref(localStorage.getItem('pkm_theme') || 'dark')
-const authUser = ref(null)
-const authMode = ref('login')
-const authUsername = ref('')
-const authNickname = ref('')
-const authPassword = ref('')
-const userMenuOpen = ref(false)
-const authStatus = ref('')
-const authError = ref('')
-const healthText = ref('检测中...')
-const dbText = ref('未检测')
 const folders = ref([])
 const expandedFolders = ref({})
 const notes = ref([])
@@ -288,89 +302,12 @@ function buildRagLinkBlock(relatedNotes) {
   ].join('\n')
 }
 
-registerUnauthorizedHandler(() => {
-  authUser.value = null
-  authStatus.value = '登录已失效，请重新登录'
+registerPostLoginHook(async () => {
+  await loadFolders()
+  await loadNotes()
 })
 
-async function checkHealth() {
-  try {
-    const res = await apiFetch('/api/health')
-    if (!res.ok) {
-      throw new Error(`HTTP ${res.status}`)
-    }
-    const data = await res.json()
-    healthText.value = data.ok ? '后端在线' : '后端返回异常'
-  } catch (error) {
-    healthText.value = `后端不可用：${error.message}`
-  }
-}
-
-async function loadCurrentUser() {
-  if (!authToken.value) {
-    return
-  }
-  try {
-    const res = await apiFetch('/api/auth/me')
-    if (!res.ok) {
-      return
-    }
-    authUser.value = await res.json()
-    const displayName = authUser.value.nickname || authUser.value.username
-    authStatus.value = `已登录：${displayName}`
-  } catch (error) {
-    authStatus.value = `读取登录态失败：${error.message}`
-  }
-}
-
-async function submitAuth() {
-  const username = authUsername.value.trim()
-  const nickname = authNickname.value.trim()
-  const password = authPassword.value.trim()
-  authError.value = ''
-  if (!username || !password) {
-    authError.value = '请输入用户名和密码'
-    return
-  }
-  const endpoint = authMode.value === 'register' ? '/api/auth/register' : '/api/auth/login'
-  try {
-    const res = await fetch(`${apiBase}${endpoint}`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        username,
-        password,
-        nickname: authMode.value === 'register' ? nickname : '',
-      }),
-    })
-    let data = {}
-    try {
-      data = await res.json()
-    } catch {
-      data = {}
-    }
-    if (!res.ok) {
-      throw new Error(data.detail || `HTTP ${res.status}`)
-    }
-    authToken.value = data.token
-    authUser.value = data.user
-    localStorage.setItem('pkm_token', data.token)
-    authPassword.value = ''
-    authNickname.value = ''
-    userMenuOpen.value = false
-    authStatus.value = authMode.value === 'register' ? '注册并登录成功' : '登录成功'
-    await loadFolders()
-    await loadNotes()
-  } catch (error) {
-    authError.value = `认证失败：${error.message}`
-  }
-}
-
-function logout() {
-  authToken.value = ''
-  authUser.value = null
+registerPostLogoutHook(() => {
   folders.value = []
   notes.value = []
   activeNoteId.value = null
@@ -384,108 +321,7 @@ function logout() {
   clearRagRecommendResult()
   clearTypoIssues()
   clearContextFiles()
-  userMenuOpen.value = false
-  localStorage.removeItem('pkm_token')
-  authStatus.value = '已退出登录'
-  authError.value = ''
-}
-
-async function changePassword() {
-  if (!authUser.value) {
-    return
-  }
-  const oldPassword = window.prompt('请输入旧密码')
-  if (oldPassword === null) {
-    return
-  }
-  const newPassword = window.prompt('请输入新密码（8-64位，需含字母和数字）')
-  if (newPassword === null) {
-    return
-  }
-  try {
-    const res = await apiFetch('/api/auth/change-password', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        old_password: oldPassword,
-        new_password: newPassword,
-      }),
-    })
-    const data = await res.json().catch(() => ({}))
-    if (!res.ok) {
-      throw new Error(data.detail || `HTTP ${res.status}`)
-    }
-    userMenuOpen.value = false
-    authStatus.value = '密码修改成功'
-  } catch (error) {
-    authError.value = `改密失败：${error.message}`
-    authStatus.value = `改密失败：${error.message}`
-  }
-}
-
-async function changeNickname() {
-  if (!authUser.value) {
-    return
-  }
-  const currentName = String(authUser.value.nickname || authUser.value.username || '').trim()
-  const nextName = window.prompt('请输入新昵称（最多24字）', currentName)
-  if (nextName === null) {
-    return
-  }
-  const nickname = nextName.trim()
-  if (!nickname) {
-    authError.value = '昵称不能为空'
-    return
-  }
-  try {
-    const res = await apiFetch('/api/auth/change-nickname', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        nickname,
-      }),
-    })
-    const data = await res.json().catch(() => ({}))
-    if (!res.ok) {
-      throw new Error(data.detail || `HTTP ${res.status}`)
-    }
-    authUser.value = data.user || authUser.value
-    userMenuOpen.value = false
-    const displayName = authUser.value.nickname || authUser.value.username
-    authStatus.value = `昵称已更新：${displayName}`
-  } catch (error) {
-    authError.value = `改昵称失败：${error.message}`
-    authStatus.value = `改昵称失败：${error.message}`
-  }
-}
-
-function currentDisplayName() {
-  if (!authUser.value) {
-    return '访客'
-  }
-  return String(authUser.value.nickname || authUser.value.username || '用户')
-}
-
-function currentAvatarText() {
-  const name = currentDisplayName().trim()
-  if (!name) {
-    return 'U'
-  }
-  return name.slice(0, 1).toUpperCase()
-}
-
-function toggleUserMenu() {
-  userMenuOpen.value = !userMenuOpen.value
-}
-
-function toggleAuthMode() {
-  authMode.value = authMode.value === 'login' ? 'register' : 'login'
-  authError.value = ''
-}
+})
 
 function triggerContextFileUpload() {
   contextFileInputRef.value?.click()
@@ -597,20 +433,6 @@ function openFolderContextMenu(event, folder) {
     y: event.clientY,
     folderId: folder.folder_id,
     folderName: folder.folder_name || '',
-  }
-}
-
-async function checkDb() {
-  dbText.value = '检测中...'
-  try {
-    const res = await apiFetch('/api/db/ping')
-    if (!res.ok) {
-      throw new Error(`HTTP ${res.status}`)
-    }
-    const data = await res.json()
-    dbText.value = data.ok ? '数据库连接正常' : '数据库返回异常'
-  } catch (error) {
-    dbText.value = `数据库不可用：${error.message}`
   }
 }
 
