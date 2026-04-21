@@ -5,9 +5,14 @@ import DOMPurify from 'dompurify'
 import * as echarts from 'echarts'
 import Vditor from 'vditor'
 import 'vditor/dist/index.css'
+import {
+  apiBase,
+  apiFetch,
+  authHeaders,
+  authToken,
+  registerUnauthorizedHandler,
+} from './api/http'
 
-const apiBase = 'http://127.0.0.1:8001'
-const authToken = ref(localStorage.getItem('pkm_token') || '')
 const uiTheme = ref(localStorage.getItem('pkm_theme') || 'dark')
 const authUser = ref(null)
 const authMode = ref('login')
@@ -283,26 +288,10 @@ function buildRagLinkBlock(relatedNotes) {
   ].join('\n')
 }
 
-function authHeaders(extraHeaders = {}) {
-  const headers = { ...extraHeaders }
-  if (authToken.value) {
-    headers.Authorization = `Bearer ${authToken.value}`
-  }
-  return headers
-}
-
-async function apiFetch(path, options = {}) {
-  const nextOptions = { ...options }
-  nextOptions.headers = authHeaders(options.headers || {})
-  const response = await fetch(`${apiBase}${path}`, nextOptions)
-  if (response.status === 401) {
-    authToken.value = ''
-    authUser.value = null
-    localStorage.removeItem('pkm_token')
-    authStatus.value = '登录已失效，请重新登录'
-  }
-  return response
-}
+registerUnauthorizedHandler(() => {
+  authUser.value = null
+  authStatus.value = '登录已失效，请重新登录'
+})
 
 async function checkHealth() {
   try {
