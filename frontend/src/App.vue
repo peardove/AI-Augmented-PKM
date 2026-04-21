@@ -1,19 +1,15 @@
 <script setup>
-import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { nextTick, onBeforeUnmount, onMounted, watch } from 'vue'
+import 'vditor/dist/index.css'
+
 import AuthModal from './components/AuthModal.vue'
-import GraphModal from './components/GraphModal.vue'
 import ChatPanel from './components/ChatPanel.vue'
 import Editor from './components/Editor.vue'
-import Sidebar from './components/Sidebar.vue'
+import GraphModal from './components/GraphModal.vue'
 import SessionModeModal from './components/SessionModeModal.vue'
-import * as echarts from 'echarts'
-import 'vditor/dist/index.css'
-import {
-  apiBase,
-  apiFetch,
-  authHeaders,
-  authToken,
-} from './api/http'
+import Sidebar from './components/Sidebar.vue'
+
+import { authToken } from './api/http'
 import {
   authStatus,
   authUser,
@@ -23,8 +19,6 @@ import {
   checkHealth,
   currentAvatarText,
   currentDisplayName,
-  dbText,
-  healthText,
   loadCurrentUser,
   logout,
   registerPostLoginHook,
@@ -34,57 +28,22 @@ import {
 } from './composables/useAuth'
 import {
   closeFolderContextMenu,
-  createFolder,
-  deleteFolder,
-  expandedFolders,
-  folderContextMenu,
-  folderStatus,
   folders,
-  isFolderExpanded,
+  folderStatus,
   loadFolders,
-  openFolderContextMenu,
   registerPostFolderDeleteHook,
-  renameFolder,
-  toggleFolderExpanded,
 } from './composables/useFolders'
 import {
   activeNoteId,
   cancelNoteSearchTimer,
   contentInput,
-  createNote,
-  createNoteInFolderByContext,
-  deleteCurrentNote,
-  displayedFolders,
-  dragOverFolderId,
-  dragOverNoteId,
-  draggingNoteId,
-  handleNoteDragEnd,
-  handleNoteDragStart,
-  incomingLinks,
-  loadNoteLinks,
   loadNotes,
-  loadingNotes,
-  markDragOverFolder,
-  markDragOverNote,
-  noteContentSearchCache,
   noteFolderId,
-  noteMatchesSearch,
-  noteSearchActive,
-  noteSearchKeyword,
-  noteSearchLoading,
-  noteSearchMatchedIds,
   notes,
-  notesInFolder,
-  openNote,
-  outgoingLinks,
   registerPostNoteDeleteHook,
   registerPostNoteOpenHook,
-  reorderNoteTo,
-  runNoteSearchDebounced,
-  saveCurrentNote,
   saveText,
   titleInput,
-  uncategorizedNotes,
 } from './composables/useNotes'
 import {
   applyThemeToDocument,
@@ -92,6 +51,7 @@ import {
   endResize,
   leftPaneCollapsed,
   leftPaneWidth,
+  resetPaneWidth,
   rightPaneCollapsed,
   rightPaneWidth,
   toggleLeftPane,
@@ -102,114 +62,18 @@ import {
 import {
   autoResizeEditorTextarea,
   destroyVditorEditor,
-  editorPreviewRef,
-  editorTextareaRef,
-  editorViewMode,
   ensureVditorEditor,
-  handleEditorPreviewClick,
   refreshEditorPreview,
-  renderMarkdown,
-  toWikiMarkdown,
-  vditorEditorRef,
 } from './composables/useEditor'
 import {
   activeSessionId,
-  applySessionModes,
-  assistantMode,
-  autoScrollEnabled,
-  buildAdditionalContext,
-  buildWorkspaceOverviewContext,
-  canSendMessage,
-  chatInput,
-  chatListRef,
   chatMessages,
   chatSessions,
-  chatStatus,
   clearContextFiles,
-  closeSessionModePicker,
-  confirmCreateSessionWithMode,
-  contextFileInputRef,
-  contextFiles,
-  contextUploadStatus,
-  contextUploadTooltip,
-  createChatSession,
-  createdSessionModeOverrides,
-  currentSessionModeText,
   defaultChatMessages,
-  deleteActiveChatSession,
-  formatAiError,
-  getActiveChatSession,
-  getSessionBoundModes,
-  handleChatInputKeydown,
-  handleChatScroll,
-  handleContextFileChange,
-  isStreaming,
   loadChatSessions,
-  loadingSessions,
-  modeLabel,
-  normalizeAssistantMode,
-  normalizeSceneMode,
-  openChatSession,
-  openSessionModePicker,
-  removeContextFile,
-  renameActiveChatSession,
-  sceneLabel,
-  sceneMode,
-  scrollChatToBottom,
-  sendMessage,
-  sessionModeDraftAssistant,
-  sessionModeDraftScene,
-  sessionModePickerNoteId,
-  sessionModePickerVisible,
-  triggerContextFileUpload,
-  uploadingContextFile,
 } from './composables/useChat'
-import {
-  AI_SUPPLEMENT_END,
-  AI_SUPPLEMENT_START,
-  RAG_LINK_BLOCK_END,
-  RAG_LINK_BLOCK_START,
-  augmentingNote,
-  buildAiSupplementBlock,
-  buildRagLinkBlock,
-  clearPendingSupplement,
-  clearRagRecommendResult,
-  confirmBuildRagLinks,
-  confirmKeepSupplement,
-  discardSupplement,
-  pendingSupplement,
-  recommendRelatedNotes,
-  rejectBuildRagLinks,
-  ragLinkConfirmVisible,
-  ragRecommendText,
-  ragRecommendedNotes,
-  ragRecommending,
-  stripExistingAiSupplement,
-  stripExistingRagLinkBlock,
-} from './composables/useAugment'
-import {
-  applyGrammarIssue,
-  applyTypoIssue,
-  grammarIssues,
-  ignoreGrammarIssue,
-  ignoreTypoIssue,
-  locateGrammarIssue,
-  locateTypoIssue,
-  proofreadExpanded,
-  proofreadStatus,
-  proofreading,
-  runGrammarProofread,
-  runTypoProofread,
-  typoIssues,
-} from './composables/useProofread'
-import {
-  disposeGraphChart,
-  openGraph,
-} from './composables/useGraph'
-
-const sessionListExpanded = ref(false)
-const aiToolboxExpanded = ref(true)
-
+import { disposeGraphChart } from './composables/useGraph'
 
 registerPostLoginHook(async () => {
   await loadFolders()
@@ -253,7 +117,6 @@ registerPostNoteDeleteHook(() => {
   activeSessionId.value = null
   chatMessages.value = defaultChatMessages()
 })
-
 
 onMounted(() => {
   applyThemeToDocument()
@@ -383,7 +246,7 @@ onBeforeUnmount(() => {
         :class="uiTheme === 'dark' ? 'border-zinc-800 bg-zinc-950/40' : 'border-zinc-300 bg-zinc-50/70'"
       >
         <Editor />
-            </main>
+      </main>
 
       <div
         v-if="!rightPaneCollapsed"
@@ -398,7 +261,7 @@ onBeforeUnmount(() => {
         :style="{ width: rightPaneCollapsed ? '0px' : `${rightPaneWidth}px`, padding: rightPaneCollapsed ? '0px' : undefined }"
       >
         <ChatPanel v-if="!rightPaneCollapsed" />
-            </section>
+      </section>
     </div>
     <GraphModal />
     <SessionModeModal />
@@ -406,38 +269,38 @@ onBeforeUnmount(() => {
   </div>
 </template>
 
-<style scoped>
-.markdown-content:deep(h1),
-.markdown-content:deep(h2),
-.markdown-content:deep(h3) {
+<style>
+.markdown-content h1,
+.markdown-content h2,
+.markdown-content h3 {
   margin: 0.5rem 0;
   font-weight: 700;
 }
 
-.markdown-content:deep(p) {
+.markdown-content p {
   margin: 0.4rem 0;
 }
 
-.markdown-content:deep(ul),
-.markdown-content:deep(ol) {
+.markdown-content ul,
+.markdown-content ol {
   margin: 0.4rem 0;
   padding-left: 1.2rem;
 }
 
-.markdown-content:deep(code) {
+.markdown-content code {
   border-radius: 0.25rem;
   background: rgb(39 39 42);
   padding: 0.1rem 0.3rem;
 }
 
-.markdown-content:deep(pre) {
+.markdown-content pre {
   overflow-x: auto;
   border-radius: 0.4rem;
   background: rgb(24 24 27);
   padding: 0.6rem;
 }
 
-.chat-markdown:deep(p:first-child) {
+.chat-markdown p:first-child {
   margin-top: 0;
 }
 
