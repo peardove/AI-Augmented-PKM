@@ -1160,13 +1160,13 @@ function initGraphChart() {
   graphChart = echarts.init(graphContainerRef.value)
 
   const nodeData = (graphNodes.value || []).map((n) => ({
-    id: n.note_id,
+    id: String(n.note_id),
     name: n.title,
   }))
 
   const linkData = (graphEdges.value || []).map((e) => ({
-    source: e.source_note_id,
-    target: e.target_note_id,
+    source: String(e.source_note_id),
+    target: String(e.target_note_id),
   }))
 
   const option = {
