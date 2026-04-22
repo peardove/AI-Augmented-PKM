@@ -219,12 +219,45 @@ async def init_db(engine: AsyncEngine) -> None:
                 text("ALTER TABLE note_chat_sessions ADD COLUMN scope VARCHAR(16) NOT NULL DEFAULT 'note'")
             )
 
-    # 超管会话 note_id 可为空
+    # 超管会话：note_id 必须可为 NULL（若表仍是 NOT NULL，仅 MODIFY 会失败，需先删外键再改，见下块）
     async with engine.begin() as conn:
-        try:
-            await conn.execute(text("ALTER TABLE note_chat_sessions MODIFY note_id BIGINT NULL"))
-        except Exception:
-            pass
+        null_r = await conn.execute(
+            text(
+                "SELECT IS_NULLABLE FROM information_schema.COLUMNS "
+                "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'note_chat_sessions' AND COLUMN_NAME = 'note_id'"
+            )
+        )
+        null_row = null_r.first()
+        if not null_row or (str(null_row[0]).upper() != "YES"):
+            fk_r = await conn.execute(
+                text(
+                    "SELECT CONSTRAINT_NAME FROM information_schema.KEY_COLUMN_USAGE "
+                    "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'note_chat_sessions' "
+                    "AND COLUMN_NAME = 'note_id' AND REFERENCED_TABLE_NAME = 'notes' LIMIT 1"
+                )
+            )
+            fk_name = fk_r.scalar()
+            if fk_name:
+                # MySQL 要求先删外键，才能把 note_id 改为可空
+                await conn.execute(text(f"ALTER TABLE note_chat_sessions DROP FOREIGN KEY `{fk_name}`"))
+            # 与 notes.note_id 同类型，避免不兼容
+            t_r = await conn.execute(
+                text(
+                    "SELECT COLUMN_TYPE FROM information_schema.COLUMNS "
+                    "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'notes' AND COLUMN_NAME = 'note_id'"
+                )
+            )
+            note_id_type = t_r.scalar() or "BIGINT"
+            await conn.execute(
+                text(f"ALTER TABLE note_chat_sessions MODIFY COLUMN note_id {note_id_type} NULL")
+            )
+            if fk_name:
+                await conn.execute(
+                    text(
+                        "ALTER TABLE note_chat_sessions ADD CONSTRAINT fk_nchat_session_note_id "
+                        "FOREIGN KEY (note_id) REFERENCES notes (note_id)"
+                    )
+                )
 
 
 async def ensure_default_user(session: AsyncSession) -> None:
