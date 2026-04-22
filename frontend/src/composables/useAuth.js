@@ -174,9 +174,11 @@ export async function changePassword() {
     }
     userMenuOpen.value = false
     authStatus.value = '密码修改成功'
+    window.alert('密码修改成功')
   } catch (error) {
     authError.value = `改密失败：${error.message}`
     authStatus.value = `改密失败：${error.message}`
+    window.alert(`改密失败：${error.message}`)
   }
 }
 
@@ -212,9 +214,11 @@ export async function changeNickname() {
     userMenuOpen.value = false
     const displayName = authUser.value.nickname || authUser.value.username
     authStatus.value = `昵称已更新：${displayName}`
+    window.alert(`昵称已更新为：${displayName}`)
   } catch (error) {
     authError.value = `改昵称失败：${error.message}`
     authStatus.value = `改昵称失败：${error.message}`
+    window.alert(`改昵称失败：${error.message}`)
   }
 }
 

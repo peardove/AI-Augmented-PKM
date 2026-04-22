@@ -267,7 +267,9 @@ export async function loadNotes() {
     })
     noteContentSearchCache.value = nextCache
     if (notes.value.length > 0 && !activeNoteId.value) {
-      await openNote(notes.value[0].note_id)
+      const savedId = Number(localStorage.getItem('pkm_active_note_id') || 0)
+      const targetId = savedId && validIds.has(savedId) ? savedId : notes.value[0].note_id
+      await openNote(targetId)
     }
   } catch (error) {
     console.error(error)
@@ -288,6 +290,9 @@ export async function openNote(noteId) {
     titleInput.value = note.title
     contentInput.value = note.content_md
     saveText.value = '已加载'
+    try {
+      localStorage.setItem('pkm_active_note_id', String(note.note_id))
+    } catch {}
     await runPostNoteOpenHooks(note)
     await loadNoteLinks(note.note_id)
   } catch (error) {
@@ -378,6 +383,9 @@ export async function deleteCurrentNote() {
     contentInput.value = ''
     outgoingLinks.value = []
     incomingLinks.value = []
+    try {
+      localStorage.removeItem('pkm_active_note_id')
+    } catch {}
     await runPostNoteDeleteHooks()
     saveText.value = '删除成功'
     await loadNotes()

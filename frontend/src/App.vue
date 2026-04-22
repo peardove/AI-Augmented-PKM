@@ -48,6 +48,7 @@ import {
 import {
   applyThemeToDocument,
   beginResize,
+  draggingSide,
   endResize,
   leftPaneCollapsed,
   leftPaneWidth,
@@ -91,6 +92,9 @@ registerPostLogoutHook(() => {
   activeSessionId.value = null
   chatMessages.value = defaultChatMessages()
   clearContextFiles()
+  try {
+    localStorage.removeItem('pkm_active_note_id')
+  } catch {}
 })
 
 watch(folderStatus, (value) => {
@@ -227,8 +231,11 @@ onBeforeUnmount(() => {
     </div>
     <div class="flex min-h-0 flex-1 min-w-0 overflow-hidden">
       <aside
-        class="relative shrink-0 overflow-y-auto border-r p-4 transition-[width,padding] duration-200"
-        :class="uiTheme === 'dark' ? 'border-zinc-800 bg-zinc-900/40' : 'border-zinc-300 bg-zinc-50'"
+        class="relative shrink-0 overflow-y-auto border-r p-4"
+        :class="[
+          uiTheme === 'dark' ? 'border-zinc-800 bg-zinc-900/40' : 'border-zinc-300 bg-zinc-50',
+          draggingSide ? '' : 'transition-[width,padding] duration-200',
+        ]"
         :style="{ width: leftPaneCollapsed ? '0px' : `${leftPaneWidth}px`, padding: leftPaneCollapsed ? '0px' : undefined, borderRightWidth: leftPaneCollapsed ? '0px' : undefined }"
       >
         <Sidebar v-if="!leftPaneCollapsed" />
@@ -256,8 +263,11 @@ onBeforeUnmount(() => {
       ></div>
 
       <section
-        class="min-w-0 shrink-0 overflow-y-auto p-4 transition-[width,padding] duration-200"
-        :class="uiTheme === 'dark' ? 'bg-zinc-950/30 text-zinc-100' : 'bg-zinc-100 text-zinc-900'"
+        class="min-w-0 shrink-0 overflow-y-auto p-4"
+        :class="[
+          uiTheme === 'dark' ? 'bg-zinc-950/30 text-zinc-100' : 'bg-zinc-100 text-zinc-900',
+          draggingSide ? '' : 'transition-[width,padding] duration-200',
+        ]"
         :style="{ width: rightPaneCollapsed ? '0px' : `${rightPaneWidth}px`, padding: rightPaneCollapsed ? '0px' : undefined }"
       >
         <ChatPanel v-if="!rightPaneCollapsed" />
@@ -290,6 +300,7 @@ onBeforeUnmount(() => {
 .markdown-content code {
   border-radius: 0.25rem;
   background: rgb(39 39 42);
+  color: rgb(228 228 231);
   padding: 0.1rem 0.3rem;
 }
 
@@ -297,7 +308,25 @@ onBeforeUnmount(() => {
   overflow-x: auto;
   border-radius: 0.4rem;
   background: rgb(24 24 27);
+  color: rgb(228 228 231);
   padding: 0.6rem;
+}
+
+.markdown-content pre code {
+  background: transparent;
+  padding: 0;
+  color: inherit;
+}
+
+[data-theme="light"] .markdown-content code {
+  background: rgb(228 228 231);
+  color: rgb(24 24 27);
+}
+
+[data-theme="light"] .markdown-content pre {
+  background: rgb(244 244 245);
+  color: rgb(24 24 27);
+  border: 1px solid rgb(228 228 231);
 }
 
 .chat-markdown p:first-child {

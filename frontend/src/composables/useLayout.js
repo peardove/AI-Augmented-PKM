@@ -44,26 +44,42 @@ function viewportWidth() {
   return window.innerWidth || document.documentElement.clientWidth || 1280
 }
 
+let pendingClientX = 0
+let rafPending = false
+
+function flushResize() {
+  rafPending = false
+  if (!draggingSide.value) {
+    return
+  }
+  const vw = viewportWidth()
+  const maxByHalf = Math.floor(vw * 0.5)
+
+  if (draggingSide.value === 'left') {
+    const maxLeft = Math.max(
+      MIN_LEFT_PANE,
+      Math.min(maxByHalf, vw - rightPaneWidth.value - MIN_CENTER_PANE),
+    )
+    leftPaneWidth.value = clamp(pendingClientX, MIN_LEFT_PANE, maxLeft)
+    return
+  }
+  const maxRight = Math.max(
+    MIN_RIGHT_PANE,
+    Math.min(maxByHalf, vw - leftPaneWidth.value - MIN_CENTER_PANE),
+  )
+  rightPaneWidth.value = clamp(vw - pendingClientX, MIN_RIGHT_PANE, maxRight)
+}
+
 function handleResize(event) {
   if (!draggingSide.value) {
     return
   }
-
-  const vw = viewportWidth()
-  const maxLeftByHalf = Math.floor(vw * 0.5)
-  const maxRightByHalf = Math.floor(vw * 0.5)
-  const maxLeftByCenter = vw - rightPaneWidth.value - MIN_CENTER_PANE
-  const maxRightByCenter = vw - leftPaneWidth.value - MIN_CENTER_PANE
-  const maxLeft = Math.max(MIN_LEFT_PANE, Math.min(maxLeftByHalf, maxLeftByCenter))
-  const maxRight = Math.max(MIN_RIGHT_PANE, Math.min(maxRightByHalf, maxRightByCenter))
-
-  if (draggingSide.value === 'left') {
-    leftPaneWidth.value = clamp(event.clientX, MIN_LEFT_PANE, maxLeft)
+  pendingClientX = event.clientX
+  if (rafPending) {
     return
   }
-
-  const desiredRight = vw - event.clientX
-  rightPaneWidth.value = clamp(desiredRight, MIN_RIGHT_PANE, maxRight)
+  rafPending = true
+  window.requestAnimationFrame(flushResize)
 }
 
 export function beginResize(side, event) {
@@ -73,12 +89,13 @@ export function beginResize(side, event) {
   event.preventDefault()
   draggingSide.value = side
   document.body.style.userSelect = 'none'
-  window.addEventListener('mousemove', handleResize)
+  window.addEventListener('mousemove', handleResize, { passive: true })
   window.addEventListener('mouseup', endResize)
 }
 
 export function endResize() {
   draggingSide.value = null
+  rafPending = false
   document.body.style.userSelect = ''
   window.removeEventListener('mousemove', handleResize)
   window.removeEventListener('mouseup', endResize)
