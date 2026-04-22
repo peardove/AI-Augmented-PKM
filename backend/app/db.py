@@ -2,7 +2,7 @@ import os
 
 from typing import Optional
 
-from sqlalchemy import DateTime, ForeignKey, String, Text, func, select, text
+from sqlalchemy import BigInteger, DateTime, ForeignKey, String, Text, func, select, text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -100,12 +100,13 @@ class NoteChatSession(Base):
 class SupervisorAction(Base):
     __tablename__ = "supervisor_actions"
 
-    action_id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    # 与 MySQL 已有表 note_chat_sessions.session_id 保持同为 BIGINT，否则外键 3780 不兼容
+    action_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.user_id"), index=True)
-    session_id: Mapped[int] = mapped_column(ForeignKey("note_chat_sessions.session_id"), index=True)
+    session_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("note_chat_sessions.session_id"), index=True)
     action_type: Mapped[str] = mapped_column(String(32))
     target_kind: Mapped[str] = mapped_column(String(16))
-    target_id: Mapped[Optional[int]] = mapped_column(nullable=True, index=True)
+    target_id: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True, index=True)
     target_name: Mapped[str] = mapped_column(String(255), default="")
     payload_json: Mapped[str] = mapped_column(Text, default="{}")
     status: Mapped[str] = mapped_column(String(16), default="ok")
