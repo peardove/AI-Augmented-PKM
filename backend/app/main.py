@@ -18,7 +18,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from .core.database import engine, pg_engine, session_maker
 from .db import ensure_default_user, init_db
 from .pg_db import init_pg_db
-from .routers import agent, auth, chat, folders, notes, rag
+from .routers import agent, auth, chat, folders, notes, rag, supervisor
 from .services.embedding import get_local_embedding_model
 
 
@@ -55,3 +55,4 @@ app.include_router(notes.router)
 app.include_router(chat.router)
 app.include_router(agent.router)
 app.include_router(rag.router)
+app.include_router(supervisor.router)

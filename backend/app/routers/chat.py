@@ -20,6 +20,50 @@ from ..services.llm import build_openai_client
 router = APIRouter()
 
 
+@router.get("/api/chat-sessions/search")
+async def search_all_chat_sessions(q: str = "", current_user: User = Depends(get_current_user)):
+    keyword = (q or "").strip()
+    if not keyword:
+        return {"sessions": []}
+    pattern = f"%{keyword}%"
+    async with session_maker() as session:
+        m_res = await session.execute(
+            select(NoteChatMessage.session_id)
+            .join(NoteChatSession, NoteChatMessage.session_id == NoteChatSession.session_id)
+            .where(NoteChatSession.user_id == current_user.user_id, NoteChatMessage.content.like(pattern))
+        )
+        from_msg = {int(r.session_id) for r in m_res.all()}
+        t_res = await session.execute(
+            select(NoteChatSession.session_id).where(
+                NoteChatSession.user_id == current_user.user_id,
+                NoteChatSession.session_title.like(pattern),
+            )
+        )
+        from_title = {int(r.session_id) for r in t_res.all()}
+        all_ids = from_msg | from_title
+        if not all_ids:
+            return {"sessions": []}
+        result = await session.execute(
+            select(NoteChatSession)
+            .where(NoteChatSession.session_id.in_(all_ids), NoteChatSession.user_id == current_user.user_id)
+            .order_by(desc(NoteChatSession.updated_at))
+            .limit(200)
+        )
+        rows = result.scalars().all()
+        return {
+            "sessions": [
+                {
+                    "session_id": r.session_id,
+                    "session_title": r.session_title,
+                    "note_id": r.note_id,
+                    "scope": getattr(r, "scope", None) or "note",
+                    "updated_at": r.updated_at.isoformat() if r.updated_at else None,
+                }
+                for r in rows
+            ]
+        }
+
+
 @router.get("/api/notes/{note_id}/chat-sessions")
 async def get_chat_sessions(note_id: int, current_user: User = Depends(get_current_user)):
     async with session_maker() as session:
@@ -66,6 +110,7 @@ async def create_chat_session(
             session_title=payload.session_title.strip() or "新会话",
             assistant_mode=(payload.assistant_mode or "dialogue").strip().lower(),
             scene_mode=(payload.scene_mode or "study").strip().lower(),
+            scope="note",
         )
         session.add(chat_session)
         await session.commit()

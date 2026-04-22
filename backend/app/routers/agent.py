@@ -9,14 +9,7 @@ from ..core.database import session_maker
 from ..core.deps import get_current_user
 from ..db import User
 from ..models.schemas import AgentChatRequest, GrammarProofreadRequest, NoteAugmentRequest, TypoProofreadRequest
-from ..services.llm import (
-    build_openai_client,
-    extract_supervisor_operations,
-    sse_event,
-    strip_supervisor_ops_block,
-    try_parse_json_object,
-)
-from ..services.supervisor import execute_supervisor_operations
+from ..services.llm import build_openai_client, sse_event, try_parse_json_object
 
 router = APIRouter()
 
@@ -34,13 +27,6 @@ async def agent_chat(payload: AgentChatRequest, current_user: User = Depends(get
 
     if assistant_mode == "assist":
         assistant_mode_prompt = "当前为【智能伴写】模式：优先给出结构化建议，如错别字、语病、表达优化和补充段落。"
-    elif assistant_mode == "supervisor":
-        assistant_mode_prompt = (
-            "当前为【超管模式】：你可以基于用户指令执行文件管理操作。允许操作包括："
-            "1) 新建文件夹(create_folder)；2) 新建笔记(create_note/create_file)；"
-            "3) 写入笔记(write_note/write_file，支持 replace/append)；4) 移动笔记(move_note/move_file)。"
-            "严禁删除任何数据。"
-        )
     else:
         assistant_mode_prompt = "当前为【对话】模式：优先直接回答用户问题，保持自然交流。"
 
@@ -49,11 +35,7 @@ async def agent_chat(payload: AgentChatRequest, current_user: User = Depends(get
         if scene_mode == "diary"
         else "当前为【学习】场景：强调知识讲解、概念拆解和例子说明。"
     )
-    mode_label = (
-        "智能伴写" if assistant_mode == "assist"
-        else "超管模式" if assistant_mode == "supervisor"
-        else "对话模式"
-    )
+    mode_label = "智能伴写" if assistant_mode == "assist" else "对话模式"
     scene_label = "日记模式" if scene_mode == "diary" else "学习模式"
     mode_snapshot_prompt = (
         f"当前模式快照：功能模式={mode_label}；场景模式={scene_label}。"
@@ -78,59 +60,13 @@ async def agent_chat(payload: AgentChatRequest, current_user: User = Depends(get
 
     async def event_generator() -> AsyncGenerator[str, None]:
         try:
-            if assistant_mode == "supervisor":
-                composed_messages.append(
-                    {
-                        "role": "system",
-                        "content": (
-                            "当你认为需要执行知识库操作时，请在回答末尾追加一个 JSON 代码块，格式严格如下：\n"
-                            "```json\n"
-                            "{\"operations\":[{\"type\":\"create_folder\",\"folder_name\":\"示例\"}]}\n"
-                            "```\n"
-                            "可选 type: create_folder, create_note, create_file, write_note, write_file, move_note, move_file。\n"
-                            "如果无需执行操作，则不要输出 JSON 代码块。"
-                        ),
-                    }
-                )
-                completion = await client.chat.completions.create(
-                    model=LLM_MODEL, messages=composed_messages, stream=False, temperature=0.4,
-                )
-                raw_text = ""
-                if completion.choices and completion.choices[0].message:
-                    raw_text = completion.choices[0].message.content or ""
-                operations = extract_supervisor_operations(raw_text)
-                execution_results = await execute_supervisor_operations(operations, current_user.user_id, session_maker)
-                plain_text = strip_supervisor_ops_block(raw_text)
-                if execution_results:
-                    summary_lines = ["", "【超管执行结果】"]
-                    for item in execution_results:
-                        status = item.get("status")
-                        op_type = item.get("type", "unknown")
-                        if status == "ok":
-                            summary_lines.append(f"- ✅ {op_type} 执行成功")
-                        elif status == "skipped":
-                            summary_lines.append(f"- ⏭️ {op_type} 已跳过：{item.get('reason', '无')}")
-                        else:
-                            summary_lines.append(f"- ❌ {op_type} 执行失败：{item.get('reason', '未知错误')}")
-                    plain_text = (plain_text + "\n" + "\n".join(summary_lines)).strip()
-                if not plain_text:
-                    plain_text = "我已处理你的请求。"
-                yield sse_event({"type": "token", "content": plain_text})
-                yield sse_event(
-                    {
-                        "type": "supervisor_ops",
-                        "results": execution_results,
-                        "applied": any(item.get("status") == "ok" for item in execution_results),
-                    }
-                )
-            else:
-                stream = await client.chat.completions.create(
-                    model=LLM_MODEL, messages=composed_messages, stream=True, temperature=0.7,
-                )
-                async for chunk in stream:
-                    delta = chunk.choices[0].delta.content if chunk.choices else None
-                    if delta:
-                        yield sse_event({"type": "token", "content": delta})
+            stream = await client.chat.completions.create(
+                model=LLM_MODEL, messages=composed_messages, stream=True, temperature=0.7,
+            )
+            async for chunk in stream:
+                delta = chunk.choices[0].delta.content if chunk.choices else None
+                if delta:
+                    yield sse_event({"type": "token", "content": delta})
             yield sse_event({"type": "done"})
         except Exception as error:
             yield sse_event({"type": "error", "content": str(error)})

@@ -5,6 +5,7 @@ from sqlalchemy import select
 from ..core.database import session_maker
 from ..core.deps import get_current_user
 from ..db import Note, NoteFolder, User
+from ..services.naming import folder_name_exists
 from ..models.schemas import NoteFolderCreateRequest, NoteFolderRenameRequest
 
 router = APIRouter()
@@ -35,6 +36,8 @@ async def create_folder(payload: NoteFolderCreateRequest, current_user: User = D
     if len(folder_name) > 60:
         raise HTTPException(status_code=400, detail="文件夹名称最多 60 个字符")
     async with session_maker() as session:
+        if await folder_name_exists(session, current_user.user_id, folder_name):
+            raise HTTPException(status_code=409, detail="已存在同名文件夹，请使用其他名称")
         folder = NoteFolder(user_id=current_user.user_id, folder_name=folder_name)
         session.add(folder)
         await session.commit()
@@ -65,6 +68,8 @@ async def rename_folder(
         folder = result.scalar_one_or_none()
         if folder is None:
             raise HTTPException(status_code=404, detail="文件夹不存在")
+        if await folder_name_exists(session, current_user.user_id, folder_name, exclude_folder_id=folder_id):
+            raise HTTPException(status_code=409, detail="已存在同名文件夹，请使用其他名称")
         folder.folder_name = folder_name
         await session.commit()
         await session.refresh(folder)

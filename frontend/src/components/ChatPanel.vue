@@ -51,6 +51,8 @@ import {
   runTypoProofread,
   typoIssues,
 } from '../composables/useProofread'
+import SupervisorPanel from './SupervisorPanel.vue'
+import { supervisorViewActive } from '../composables/useSupervisor'
 
 const sessionListExpanded = ref(false)
 const aiToolboxExpanded = ref(true)
@@ -62,6 +64,8 @@ const proofreadExpanded = ref(false)
     <div class="mb-4 flex items-center justify-between">
       <h2 class="text-lg font-semibold">AI 侧边栏（流式已接入）</h2>
     </div>
+    <SupervisorPanel />
+    <template v-if="!supervisorViewActive">
     <div class="space-y-3 text-sm">
       <div
         class="rounded border p-3"
@@ -402,5 +406,6 @@ const proofreadExpanded = ref(false)
         </div>
       </div>
     </div>
+    </template>
   </div>
 </template>

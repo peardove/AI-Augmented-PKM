@@ -238,7 +238,9 @@ export async function reorderNoteTo(targetFolderId, beforeNoteId = null) {
       throw new Error(data.detail || `HTTP ${res.status}`)
     }
     await loadNotes()
-    if (activeNoteId.value) {
+    if (activeNoteId.value === movingId) {
+      await openNote(movingId)
+    } else if (activeNoteId.value) {
       const activeExists = notes.value.some((item) => item.note_id === activeNoteId.value)
       if (!activeExists) {
         activeNoteId.value = null
@@ -314,10 +316,10 @@ export async function createNote(targetFolderId = undefined) {
         folder_id: folderId || null,
       }),
     })
+    const note = await res.json().catch(() => ({}))
     if (!res.ok) {
-      throw new Error(`HTTP ${res.status}`)
+      throw new Error(note.detail || `HTTP ${res.status}`)
     }
-    const note = await res.json()
     await loadNotes()
     await openNote(note.note_id)
   } catch (error) {
@@ -353,8 +355,12 @@ export async function saveCurrentNote() {
         folder_id: noteFolderId.value || null,
       }),
     })
+    const data = await res.json().catch(() => ({}))
     if (!res.ok) {
-      throw new Error(`HTTP ${res.status}`)
+      throw new Error(data.detail || `HTTP ${res.status}`)
+    }
+    if (data.title) {
+      titleInput.value = data.title
     }
     saveText.value = '保存成功'
     await loadNoteLinks(activeNoteId.value)

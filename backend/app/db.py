@@ -77,11 +77,12 @@ class NoteChatSession(Base):
     __tablename__ = "note_chat_sessions"
 
     session_id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
-    note_id: Mapped[int] = mapped_column(ForeignKey("notes.note_id"), index=True)
+    note_id: Mapped[Optional[int]] = mapped_column(ForeignKey("notes.note_id"), index=True, nullable=True)
     user_id: Mapped[int] = mapped_column(index=True)
     session_title: Mapped[str] = mapped_column(String(120), default="新会话")
     assistant_mode: Mapped[str] = mapped_column(String(20), default="dialogue")
     scene_mode: Mapped[str] = mapped_column(String(20), default="study")
+    scope: Mapped[str] = mapped_column(String(16), default="note")
     created_at: Mapped[str] = mapped_column(DateTime, server_default=func.now())
     updated_at: Mapped[str] = mapped_column(
         DateTime,
@@ -89,11 +90,26 @@ class NoteChatSession(Base):
         onupdate=func.now(),
     )
 
-    note: Mapped["Note"] = relationship(back_populates="chat_sessions")
+    note: Mapped[Optional["Note"]] = relationship(back_populates="chat_sessions")
     messages: Mapped[list["NoteChatMessage"]] = relationship(
         back_populates="session",
         cascade="all, delete-orphan",
     )
+
+
+class SupervisorAction(Base):
+    __tablename__ = "supervisor_actions"
+
+    action_id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.user_id"), index=True)
+    session_id: Mapped[int] = mapped_column(ForeignKey("note_chat_sessions.session_id"), index=True)
+    action_type: Mapped[str] = mapped_column(String(32))
+    target_kind: Mapped[str] = mapped_column(String(16))
+    target_id: Mapped[Optional[int]] = mapped_column(nullable=True, index=True)
+    target_name: Mapped[str] = mapped_column(String(255), default="")
+    payload_json: Mapped[str] = mapped_column(Text, default="{}")
+    status: Mapped[str] = mapped_column(String(16), default="ok")
+    created_at: Mapped[Optional[str]] = mapped_column(DateTime, server_default=func.now())
 
 
 class NoteChatMessage(Base):
@@ -193,6 +209,21 @@ async def init_db(engine: AsyncEngine) -> None:
             await conn.execute(
                 text("ALTER TABLE note_chat_sessions ADD COLUMN scene_mode VARCHAR(20) NOT NULL DEFAULT 'study'")
             )
+
+    # 超管模式：note_chat_sessions.scope
+    async with engine.begin() as conn:
+        result = await conn.execute(text("SHOW COLUMNS FROM note_chat_sessions LIKE 'scope'"))
+        if result.first() is None:
+            await conn.execute(
+                text("ALTER TABLE note_chat_sessions ADD COLUMN scope VARCHAR(16) NOT NULL DEFAULT 'note'")
+            )
+
+    # 超管会话 note_id 可为空
+    async with engine.begin() as conn:
+        try:
+            await conn.execute(text("ALTER TABLE note_chat_sessions MODIFY note_id BIGINT NULL"))
+        except Exception:
+            pass
 
 
 async def ensure_default_user(session: AsyncSession) -> None:

@@ -158,7 +158,10 @@ export async function handleContextFileChange(event) {
 
 export function normalizeAssistantMode(mode) {
   const value = String(mode || '').trim().toLowerCase()
-  return ['dialogue', 'assist', 'supervisor'].includes(value) ? value : 'dialogue'
+  if (value === 'supervisor') {
+    return 'dialogue'
+  }
+  return ['dialogue', 'assist'].includes(value) ? value : 'dialogue'
 }
 
 export function normalizeSceneMode(mode) {
@@ -169,9 +172,6 @@ export function normalizeSceneMode(mode) {
 export function modeLabel(mode) {
   if (mode === 'assist') {
     return '智能伴写'
-  }
-  if (mode === 'supervisor') {
-    return '超管模式'
   }
   return '对话模式'
 }
@@ -214,7 +214,7 @@ export function openSessionModePicker(noteId = activeNoteId.value) {
   const current = getActiveChatSession()
   const baseModes = getSessionBoundModes(current)
   sessionModePickerNoteId.value = noteId
-  sessionModeDraftAssistant.value = baseModes.assistant_mode === 'supervisor' ? 'dialogue' : baseModes.assistant_mode
+  sessionModeDraftAssistant.value = baseModes.assistant_mode
   sessionModeDraftScene.value = baseModes.scene_mode
   sessionModePickerVisible.value = true
 }
@@ -470,12 +470,7 @@ export async function sendMessage() {
   }
   chatMessages.value.push(assistantMsg)
   isStreaming.value = true
-  chatStatus.value =
-    assistant_mode === 'assist'
-      ? '智能伴写处理中...'
-      : assistant_mode === 'supervisor'
-        ? '超管模式处理中...'
-        : 'AI 回复中...'
+  chatStatus.value = assistant_mode === 'assist' ? '智能伴写处理中...' : 'AI 回复中...'
   chatInput.value = ''
   await scrollChatToBottom()
 
@@ -526,8 +521,7 @@ export async function refreshWorkspaceAfterSupervisorOps() {
 export async function runDialogueModeMessage(assistantMsg, boundAssistantMode, boundSceneMode) {
   const noteContext = `标题：${titleInput.value || '未命名笔记'}\n\n正文：\n${contentInput.value || ''}`
   const fileContext = buildAdditionalContext()
-  const workspaceContext = boundAssistantMode === 'supervisor' ? buildWorkspaceOverviewContext() : ''
-  const additionalContext = [fileContext, workspaceContext].filter(Boolean).join('\n\n')
+  const additionalContext = fileContext
   const payload = {
     current_note_content: noteContext,
     additional_context: additionalContext,
@@ -554,7 +548,7 @@ export async function runDialogueModeMessage(assistantMsg, boundAssistantMode, b
   const decoder = new TextDecoder('utf-8')
   let buffer = ''
   let doneReceived = false
-  let shouldRefreshWorkspace = false
+  const shouldRefreshWorkspace = false
 
   while (true) {
     const { value, done } = await reader.read()
@@ -582,8 +576,6 @@ export async function runDialogueModeMessage(assistantMsg, boundAssistantMode, b
         } else if (data.type === 'done') {
           doneReceived = true
           chatStatus.value = '回复完成'
-        } else if (data.type === 'supervisor_ops') {
-          shouldRefreshWorkspace = !!data.applied
         } else if (data.type === 'error') {
           assistantMsg.content += `\n[错误] ${formatAiError(data.content)}`
           chatMessages.value = [...chatMessages.value]

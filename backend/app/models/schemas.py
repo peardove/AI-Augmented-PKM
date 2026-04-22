@@ -34,6 +34,11 @@ class AgentChatRequest(BaseModel):
     additional_context: str = ""
 
 
+class SupervisorChatRequest(BaseModel):
+    session_id: int
+    messages: list[ChatMessage]
+
+
 class TypoProofreadRequest(BaseModel):
     note_title: str = ""
     note_content: str
@@ -67,7 +72,7 @@ class ChatHistoryRequest(BaseModel):
 
 class ChatSessionCreateRequest(BaseModel):
     session_title: str = "新会话"
-    assistant_mode: Literal["dialogue", "assist", "supervisor"] = "dialogue"
+    assistant_mode: Literal["dialogue", "assist"] = "dialogue"
     scene_mode: Literal["study", "diary"] = "study"
 
 

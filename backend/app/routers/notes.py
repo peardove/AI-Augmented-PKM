@@ -6,6 +6,7 @@ from ..core.database import session_maker
 from ..core.deps import get_current_user
 from ..db import Note, NoteFolder, NoteLink, User
 from ..models.schemas import NoteCreateRequest, NoteReorderRequest, NoteUpdateRequest
+from ..services.naming import allocate_unique_note_title, note_title_exists
 from ..services.note_links import sync_note_links
 from ..services.note_order import next_note_order, normalize_folder_note_order
 
@@ -69,9 +70,18 @@ async def create_note(payload: NoteCreateRequest, current_user: User = Depends(g
             folder = folder_result.scalar_one_or_none()
             if folder is None:
                 raise HTTPException(status_code=404, detail="文件夹不存在")
+        raw_title = payload.title.strip() or "未命名笔记"
+        if raw_title == "未命名笔记":
+            title = await allocate_unique_note_title(
+                session, current_user.user_id, folder_id, "未命名笔记", exclude_note_id=None
+            )
+        else:
+            if await note_title_exists(session, current_user.user_id, folder_id, raw_title):
+                raise HTTPException(status_code=409, detail="已存在同名笔记，请使用其他标题")
+            title = raw_title
         note = Note(
             user_id=current_user.user_id,
-            title=payload.title.strip() or "未命名笔记",
+            title=title,
             content_md=payload.content_md,
             folder_id=folder_id,
             note_order=await next_note_order(session, current_user.user_id, folder_id),
@@ -120,7 +130,7 @@ async def update_note(note_id: int, payload: NoteUpdateRequest, current_user: Us
         if note is None:
             raise HTTPException(status_code=404, detail="笔记不存在")
 
-        note.title = payload.title.strip() or "未命名笔记"
+        new_title = payload.title.strip() or "未命名笔记"
         note.content_md = payload.content_md
         if payload.folder_id is not None:
             folder_result = await session.execute(
@@ -132,17 +142,44 @@ async def update_note(note_id: int, payload: NoteUpdateRequest, current_user: Us
             folder = folder_result.scalar_one_or_none()
             if folder is None:
                 raise HTTPException(status_code=404, detail="文件夹不存在")
-            if note.folder_id != payload.folder_id:
+            target_folder_id = payload.folder_id
+        else:
+            target_folder_id = None
+
+        if note.folder_id != target_folder_id:
+            final_title = await allocate_unique_note_title(
+                session, current_user.user_id, target_folder_id, new_title, exclude_note_id=note.note_id
+            )
+            note.title = final_title
+            if payload.folder_id is not None:
                 old_folder_id = note.folder_id
                 note.folder_id = payload.folder_id
                 note.note_order = await next_note_order(session, current_user.user_id, payload.folder_id)
                 await normalize_folder_note_order(session, current_user.user_id, old_folder_id)
+            else:
+                if note.folder_id is not None:
+                    old_folder_id = note.folder_id
+                    note.folder_id = None
+                    note.note_order = await next_note_order(session, current_user.user_id, None)
+                    await normalize_folder_note_order(session, current_user.user_id, old_folder_id)
         else:
-            if note.folder_id is not None:
-                old_folder_id = note.folder_id
-                note.folder_id = None
-                note.note_order = await next_note_order(session, current_user.user_id, None)
-                await normalize_folder_note_order(session, current_user.user_id, old_folder_id)
+            if new_title != note.title:
+                if new_title == "未命名笔记":
+                    note.title = await allocate_unique_note_title(
+                        session, current_user.user_id, note.folder_id, "未命名笔记", exclude_note_id=note.note_id
+                    )
+                else:
+                    if await note_title_exists(
+                        session,
+                        current_user.user_id,
+                        note.folder_id,
+                        new_title,
+                        exclude_note_id=note.note_id,
+                    ):
+                        raise HTTPException(status_code=409, detail="已存在同名笔记，请使用其他标题")
+                    note.title = new_title
+            else:
+                note.title = new_title
         await sync_note_links(session, note.note_id, current_user.user_id, note.content_md)
         await session.commit()
         await session.refresh(note)
@@ -182,6 +219,14 @@ async def reorder_note(payload: NoteReorderRequest, current_user: User = Depends
                 raise HTTPException(status_code=404, detail="目标文件夹不存在")
 
         old_folder_id = note.folder_id
+        if old_folder_id != target_folder_id:
+            note.title = await allocate_unique_note_title(
+                session,
+                current_user.user_id,
+                target_folder_id,
+                note.title,
+                exclude_note_id=note.note_id,
+            )
         note.folder_id = target_folder_id
 
         target_query = select(Note).where(
